@@ -52,7 +52,7 @@ Preferir **não** usar SYSDBA no agente.
 5. Na VPS, smoke test:
    - TCP: `nc -zv 127.0.0.1 13050` (ou equivalente)
    - `isql` / script Node `node-firebird` com o user RO
-   - playground: tool `fb_connect` / `fb_list_tables`
+   - playground: tool `fb_connect` / `fb_list_tables` (SQL tools run **without** Approve by default; set `ACESYS_SQL_REQUIRE_APPROVAL=true` only if you want HITL again). Read-only SELECT gate + row cap + timeout remain on.
 
 6. Fim da visita: fechar túnel; se apropriado, `ALTER USER` / drop do RO e atualizar ou limpar senha no `.env` da VPS (ver revogação no doc de arquitetura).
 

@@ -5,6 +5,7 @@
   "description": "agent project: acesys-base",
   "scripts": {
     "check": "tsc --noEmit",
+    "test:sql-policy": "npx --yes tsx bot/lib/sql-policy.selftest.ts",
     "dev": "agent-sdk dev"
   },
   "dependencies": {

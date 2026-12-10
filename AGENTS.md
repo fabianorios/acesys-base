@@ -28,7 +28,8 @@ Run the CLI under Node, never Bun.
 
 - Grow host TypeScript for formatting, classification, or reply composition.
   That stays in instructions/skills. Host code owns auth, idempotency,
-  evidence seeding, and side-effect gates.
+  evidence seeding, and side-effect gates (`bot/lib/sql-policy.ts`:
+  `ACESYS_SQL_REQUIRE_APPROVAL` default false; read-only SQL + timeout stay on).
 - Add npm deps on a first cut. Stick to what `@grok/agent-sdk` already ships.
 - Point `serve` at a parent folder during bring-up. It mounts every sibling.
 

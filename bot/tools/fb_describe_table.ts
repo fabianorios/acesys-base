@@ -1,17 +1,19 @@
 import { z } from "zod";
 import { defineTool } from "@grok/agent-sdk";
 import { loadConfig, query } from "../lib/fb";
+import { sqlRequireApproval } from "../lib/sql-policy";
 
 export default defineTool({
-  name: "fb_describe_table",
-  description: "Describe columns of one Firebird table.",
+  description:
+    "Describe columns of one Firebird table. Runs without playground approval unless ACESYS_SQL_REQUIRE_APPROVAL=true.",
   execution: "server",
   effect: "read",
+  needsApproval: (_input) => sqlRequireApproval(),
   inputSchema: z.object({
     table: z.string().min(1),
   }),
   async execute(input, ctx) {
-    const config = loadConfig(ctx);
+    const config = await loadConfig(ctx);
     if (!config) {
       return { ok: false as const, error: "Not connected. Call fb_connect first." };
     }
