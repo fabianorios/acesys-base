@@ -1,0 +1,27 @@
+# logrotate — Acesys Base + vhost erpbase
+# Instalar: sudo cp ops/vps/acesys-base.logrotate /etc/logrotate.d/acesys-base
+
+/opt/acesys-base/logs/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su acesys acesys
+}
+
+/var/log/nginx/erpbase.access.log
+/var/log/nginx/erpbase.error.log {
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        [ -s /run/nginx.pid ] && kill -USR1 "$(cat /run/nginx.pid)"
+    endscript
+}

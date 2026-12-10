@@ -1,0 +1,42 @@
+[Unit]
+Description=Acesys Base (Agent SDK playground on loopback :3100)
+Documentation=file:///opt/acesys-base/ops/vps/README-cloudflare.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=acesys
+Group=acesys
+WorkingDirectory=/opt/acesys-base
+EnvironmentFile=-/opt/acesys-base/.env
+Environment=HOST=127.0.0.1
+Environment=PORT=3100
+# Confirme o comando real no host (`npx agent-sdk --help` / docs do @grok/agent-sdk).
+# O playground DEVE escutar só em 127.0.0.1:3100 (Nginx/Cloudflare na frente).
+# Não use a porta 3000 (eSocial na mesma VPS).
+ExecStart=/usr/bin/npx agent-sdk serve --dir /opt/acesys-base
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+# Hardening (Node/V8: MemoryDenyWriteExecute permanece false)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/acesys-base
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=false
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=acesys-base
+
+[Install]
+WantedBy=multi-user.target
