@@ -2,27 +2,32 @@
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
-REM Optional auto-update (ACESYS_AUTO_UPDATE=true in .env). Default off.
+REM Optional auto-update. Default off. Set ACESYS_AUTO_UPDATE=true in .env
 set "ACESYS_AUTO_UPDATE=false"
-if exist "%~dp0.env" (
-  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%~dp0.env") do (
-    if /I "%%~A"=="ACESYS_AUTO_UPDATE" set "ACESYS_AUTO_UPDATE=%%~B"
-  )
-)
-if /I "!ACESYS_AUTO_UPDATE!"=="true" (
-  if exist "%~dp0update.bat" (
-    echo [acesys] ACESYS_AUTO_UPDATE=true - update leve antes de subir...
-    call "%~dp0update.bat" /auto
-  ) else (
-    echo [acesys] ACESYS_AUTO_UPDATE=true mas update.bat ausente - pulando.
-  )
+if not exist "%~dp0.env" goto :after_env
+for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%~dp0.env") do (
+  if /I "%%~A"=="ACESYS_AUTO_UPDATE" set "ACESYS_AUTO_UPDATE=%%~B"
 )
 
+:after_env
+if /I not "!ACESYS_AUTO_UPDATE!"=="true" goto :show_version
+if not exist "%~dp0update.bat" goto :auto_missing
+echo [acesys] ACESYS_AUTO_UPDATE=true - update leve antes de subir...
+call "%~dp0update.bat" /auto
+goto :show_version
+
+:auto_missing
+echo [acesys] ACESYS_AUTO_UPDATE=true mas update.bat ausente - pulando.
+
+:show_version
 echo [acesys] versao:
 node "%~dp0tools\print-version.mjs" 2>nul
-if errorlevel 1 (
-  for /f "delims=" %%V in ('git log -1 --format^="%%h %%ad %%s" --date^=short 2^>nul') do echo [acesys] %%V
-)
+if not errorlevel 1 goto :run_serve
+git --no-pager log -1 --format="%%h %%ad %%s" --date=short 1>"%TEMP%\acesys-ver.txt" 2>nul
+set "VERLINE="
+if exist "%TEMP%\acesys-ver.txt" set /p VERLINE=<"%TEMP%\acesys-ver.txt"
+if defined VERLINE echo [acesys] !VERLINE!
 
+:run_serve
 npx --yes "@grok/agent-sdk@0.3.0" serve --dir . --mode single --dev
 endlocal

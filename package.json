@@ -7,7 +7,8 @@
     "check": "tsc --noEmit",
     "test:sql-policy": "npx --yes tsx bot/lib/sql-policy.selftest.ts",
     "dev": "agent-sdk dev",
-    "version": "node tools/print-version.mjs"
+    "version": "node tools/print-version.mjs",
+    "lint:bat": "node tools/lint-bat.mjs update.bat serve.bat serve.cmd start.bat"
   },
   "dependencies": {
     "@grok/agent-sdk": "^0.3.0",

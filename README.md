@@ -46,6 +46,12 @@ Atualizacao completa (git + npm + reinicio do servico Windows `AcesysBase` se in
 update.bat
 ```
 
+Simular sem alterar nada:
+
+```bat
+update.bat /dry-run
+```
+
 Log em `logs\update.log`. O script nao mexe em `.env`, `logs\` nem `.agent-serve\`. Alteracoes locais em arquivos **rastreados** sao guardadas com `git stash` automatico (depois: `git stash list` / `git stash pop`).
 
 ### Bootstrap em uma linha (ainda nao tem `update.bat`)
