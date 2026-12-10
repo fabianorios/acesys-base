@@ -52,7 +52,7 @@ Simular sem alterar nada:
 update.bat /dry-run
 ```
 
-Log em `logs\update.log`. O script nao mexe em `.env`, `logs\` nem `.agent-serve\`. Alteracoes locais em arquivos **rastreados** sao guardadas com `git stash` automatico (depois: `git stash list` / `git stash pop`).
+Log em `logs\update.log`. O script copia a si mesmo para `%TEMP%` antes de rodar (sobrevive se o stash tocar o working tree) e **nao** coloca `update.bat` / `serve.*` / `start.bat` no stash; se o bootstrap tiver staged esses arquivos, faz `git reset -q` neles. O script nao mexe em `.env`, `logs\` nem `.agent-serve\`. Alteracoes locais em arquivos **rastreados** sao guardadas com `git stash` automatico (depois: `git stash list` / `git stash pop`).
 
 ### Bootstrap em uma linha (ainda nao tem `update.bat`)
 

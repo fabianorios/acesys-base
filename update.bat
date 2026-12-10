@@ -6,15 +6,48 @@ REM   update.bat              atualizacao completa
 REM   update.bat /auto        fetch+pull/merge leve; nao trava se offline
 REM   update.bat /dry-run     mostra o plano; nao altera git/npm/servico
 REM
-REM Nunca altera .env, logs\ ou .agent-serve\ [stash so em arquivos rastreados].
+REM Nunca altera .env, logs\ ou .agent-serve\.
+REM Scripts em uso [update.bat serve.* start.bat] nao entram no stash.
+REM Copia a si mesmo para %%TEMP%% e re-executa de la para sobreviver a stash/reset.
+
+REM --- re-exec from TEMP so stash cannot delete the running batch ---
+if /I "%ACESYS_UPDATE_FROM_TEMP%"=="1" goto :start_work
 
 cd /d "%~dp0"
+if not exist "%CD%\package.json" (
+  echo ERRO: rode update.bat de dentro da pasta do clone.
+  exit /b 1
+)
 set "ACESYS_HOME=%CD%"
+set "ACESYS_UPDATE_FROM_TEMP=1"
+set "ACESYS_UPDATE_TEMPBAT=%TEMP%\acesys-update-run.bat"
+copy /Y "%~f0" "%ACESYS_UPDATE_TEMPBAT%" >nul
+if errorlevel 1 (
+  echo ERRO: nao foi possivel copiar update.bat para TEMP.
+  exit /b 1
+)
+call "%ACESYS_UPDATE_TEMPBAT%" %*
+set "ACESYS_UPDATE_RC=!ERRORLEVEL!"
+if exist "%ACESYS_UPDATE_TEMPBAT%" del "%ACESYS_UPDATE_TEMPBAT%" >nul 2>&1
+exit /b !ACESYS_UPDATE_RC!
+
+:start_work
+if not defined ACESYS_HOME (
+  echo ERRO: ACESYS_HOME nao definido.
+  exit /b 1
+)
+cd /d "%ACESYS_HOME%"
+if errorlevel 1 (
+  echo ERRO: nao foi possivel entrar em "%ACESYS_HOME%"
+  exit /b 1
+)
+
 set "SVC=AcesysBase"
 set "NSSM=%ACESYS_HOME%\tools\nssm.exe"
 set "MODE=full"
 set "DRYRUN=0"
 set "STASHED=0"
+set "STASH_NAME="
 set "UPDATED=0"
 set "FETCH_OK=0"
 set "EXITCODE=0"
@@ -25,6 +58,7 @@ set "MAINSHA="
 set "DIRTY_WT=0"
 set "DIRTY_IDX=0"
 set "SERVICE_PRESENT=0"
+set "BOOTSTRAP_RESET=0"
 
 if /I "%~1"=="/auto" set "MODE=auto"
 if /I "%~1"=="auto" set "MODE=auto"
@@ -41,7 +75,7 @@ if /I "%~2"=="--dry-run" set "DRYRUN=1"
 if not exist "%ACESYS_HOME%\logs" mkdir "%ACESYS_HOME%\logs"
 set "LOG=%ACESYS_HOME%\logs\update.log"
 
-call :log "========== update.bat mode=!MODE! dryrun=!DRYRUN! =========="
+call :log "========== update.bat mode=!MODE! dryrun=!DRYRUN! from_temp=1 =========="
 call :log "cwd=%ACESYS_HOME%"
 echo.
 echo === Acesys update [!MODE!] ===
@@ -58,7 +92,7 @@ where npm >nul 2>&1
 if errorlevel 1 goto :err_no_npm
 if not exist "%ACESYS_HOME%\.git" goto :err_no_gitdir
 
-for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH=%%B"
+for /f "delims=" %%B in ('git -C "%ACESYS_HOME%" rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH=%%B"
 if not defined BRANCH set "BRANCH=HEAD"
 call :log "branch=!BRANCH!"
 echo Branch atual: !BRANCH!
@@ -70,7 +104,7 @@ goto :fetch_full
 :fetch_auto
 echo Buscando origin com timeout; se offline, segue sem atualizar...
 if "!DRYRUN!"=="1" goto :fetch_dry_auto
-call git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 fetch origin 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 fetch origin 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :fetch_auto_fail
 set "FETCH_OK=1"
 call :log "fetch ok"
@@ -90,7 +124,7 @@ goto :version
 :fetch_full
 echo Buscando origin...
 if "!DRYRUN!"=="1" goto :fetch_dry_full
-call git fetch origin 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" fetch origin 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :err_fetch
 set "FETCH_OK=1"
 call :log "fetch ok"
@@ -102,39 +136,63 @@ set "FETCH_OK=1"
 goto :after_fetch
 
 :after_fetch
-REM --- stash local tracked changes only ---
-call git diff --quiet 1>>"%LOG%" 2>&1
+REM Unstage bootstrap scripts so stash cannot yank the running updater off disk.
+REM Keeps working-tree copies; only clears index entries from "git checkout -- file".
+echo Protegendo scripts em uso [update.bat serve.* start.bat]...
+if "!DRYRUN!"=="1" goto :protect_dry
+call git -C "%ACESYS_HOME%" reset -q -- update.bat serve.bat serve.cmd start.bat 1>>"%LOG%" 2>&1
+set "BOOTSTRAP_RESET=1"
+call :log "git reset -q on updater scripts"
+goto :after_protect
+
+:protect_dry
+echo DRY-RUN: git reset -q -- update.bat serve.bat serve.cmd start.bat
+set "BOOTSTRAP_RESET=1"
+
+:after_protect
+REM --- stash local tracked changes, excluding scripts in use ---
+call git -C "%ACESYS_HOME%" diff --quiet 1>>"%LOG%" 2>&1
 set "DIRTY_WT=!ERRORLEVEL!"
-call git diff --cached --quiet 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" diff --cached --quiet 1>>"%LOG%" 2>&1
 set "DIRTY_IDX=!ERRORLEVEL!"
 if not "!DIRTY_WT!"=="0" goto :do_stash
 if not "!DIRTY_IDX!"=="0" goto :do_stash
 goto :after_stash
 
 :do_stash
+set "STASH_NAME=acesys-update %DATE% %TIME%"
 echo Alteracoes locais em arquivos rastreados detectadas - guardando com git stash...
-call :log "stashing tracked local changes"
+echo Stash: !STASH_NAME!
+call :log "stashing tracked local changes name=!STASH_NAME!"
 if "!DRYRUN!"=="1" goto :stash_dry
-call git stash push -m "acesys-update auto" 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" stash push -m "!STASH_NAME!" -- . ":(exclude)update.bat" ":(exclude)serve.bat" ":(exclude)serve.cmd" ":(exclude)start.bat" 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :err_stash
 set "STASHED=1"
-echo Stash criado. Depois: git stash list   e   git stash pop
+echo.
+echo Stash criado. Conteudo:
+call git -C "%ACESYS_HOME%" stash show --stat
+echo.
+echo Depois: git stash list   /   git stash pop
 call :log "stash ok"
 goto :after_stash
 
 :stash_dry
-echo DRY-RUN: git stash push
+echo DRY-RUN: git stash push -m "!STASH_NAME!" com excludes dos scripts
 set "STASHED=1"
 goto :after_stash
 
 :after_stash
+if not exist "%ACESYS_HOME%\update.bat" (
+  echo AVISO: update.bat sumiu do disco do repo; continuando a partir de TEMP.
+  call :log "WARN update.bat missing in repo after stash; temp copy still running"
+)
 if /I "!BRANCH!"=="main" goto :update_main
 goto :update_other
 
 :update_main
 echo Atualizando main com fast-forward...
 if "!DRYRUN!"=="1" goto :pull_dry
-call git pull --ff-only origin main 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" pull --ff-only origin main 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :err_pull
 set "UPDATED=1"
 call :log "pull --ff-only ok"
@@ -148,7 +206,7 @@ goto :after_git_update
 :update_other
 echo Branch !BRANCH! diferente de main - mesclando origin/main...
 if "!DRYRUN!"=="1" goto :merge_dry
-call git merge origin/main 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" merge origin/main 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :merge_conflict
 set "UPDATED=1"
 call :log "merge origin/main ok"
@@ -161,7 +219,7 @@ goto :after_git_update
 
 :merge_conflict
 call :log "merge conflict - aborting"
-call git merge --abort 1>>"%LOG%" 2>&1
+call git -C "%ACESYS_HOME%" merge --abort 1>>"%LOG%" 2>&1
 echo.
 echo ========================================
 echo CONFLICTO ao mesclar origin/main em !BRANCH!.
@@ -188,7 +246,7 @@ goto :service
 echo Instalando dependencias npm...
 if "!DRYRUN!"=="1" goto :npm_dry
 if not exist "%ACESYS_HOME%\package-lock.json" goto :npm_install_only
-call npm ci 1>>"%LOG%" 2>&1
+call npm ci --prefix "%ACESYS_HOME%" 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :npm_ci_fallback
 call :log "npm ci ok"
 goto :service
@@ -200,13 +258,13 @@ goto :service
 :npm_ci_fallback
 call :log "npm ci falhou - tentando npm install"
 echo npm ci falhou; tentando npm install...
-call npm install 1>>"%LOG%" 2>&1
+call npm install --prefix "%ACESYS_HOME%" 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :err_npm
 call :log "npm install ok"
 goto :service
 
 :npm_install_only
-call npm install 1>>"%LOG%" 2>&1
+call npm install --prefix "%ACESYS_HOME%" 1>>"%LOG%" 2>&1
 if errorlevel 1 goto :err_npm
 call :log "npm install ok"
 goto :service
@@ -263,8 +321,15 @@ goto :version
 echo.
 echo --- Versao em execucao ---
 set "VERLINE="
-call git --no-pager log -1 --format="%%h %%ad %%s" --date=short 1>"%TEMP%\acesys-ver.txt" 2>nul
-if exist "%TEMP%\acesys-ver.txt" set /p VERLINE=<"%TEMP%\acesys-ver.txt"
+REM for /f avoids CALL double-expansion of %%h/%%ad/%%s
+for /f "delims=" %%V in ('git -C "%ACESYS_HOME%" --no-pager log -1 --pretty^=format:"%%h %%ad %%s" --date^=short 2^>nul') do set "VERLINE=%%V"
+if not defined VERLINE goto :version_oneline_fallback
+echo !VERLINE!
+call :log "HEAD=!VERLINE!"
+goto :version_compare
+
+:version_oneline_fallback
+for /f "delims=" %%V in ('git -C "%ACESYS_HOME%" --no-pager log -1 --oneline 2^>nul') do set "VERLINE=%%V"
 if not defined VERLINE goto :version_missing
 echo !VERLINE!
 call :log "HEAD=!VERLINE!"
@@ -272,14 +337,15 @@ goto :version_compare
 
 :version_missing
 echo nao foi possivel ler git log
+call :log "WARN git log unavailable"
 goto :version_compare
 
 :version_compare
 set "HEADSHA="
 set "MAINSHA="
-for /f "delims=" %%H in ('git rev-parse HEAD 2^>nul') do set "HEADSHA=%%H"
+for /f "delims=" %%H in ('git -C "%ACESYS_HOME%" rev-parse HEAD 2^>nul') do set "HEADSHA=%%H"
 if not "!FETCH_OK!"=="1" goto :version_no_main
-for /f "delims=" %%M in ('git rev-parse origin/main 2^>nul') do set "MAINSHA=%%M"
+for /f "delims=" %%M in ('git -C "%ACESYS_HOME%" rev-parse origin/main 2^>nul') do set "MAINSHA=%%M"
 if not defined MAINSHA goto :version_no_main
 if /I "!HEADSHA!"=="!MAINSHA!" goto :version_in_sync
 echo Status: HEAD diferente de origin/main
@@ -300,8 +366,9 @@ goto :version_stash_note
 :version_stash_note
 if not "!STASHED!"=="1" goto :version_done_msg
 echo.
-echo Lembrete: ha um stash com suas alteracoes locais.
+echo Lembrete: stash "!STASH_NAME!"
 echo   git stash list
+echo   git stash show --stat
 echo   git stash pop
 
 :version_done_msg

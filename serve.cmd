@@ -23,9 +23,9 @@ echo [acesys] ACESYS_AUTO_UPDATE=true mas update.bat ausente - pulando.
 echo [acesys] versao:
 node "%~dp0tools\print-version.mjs" 2>nul
 if not errorlevel 1 goto :run_serve
-git --no-pager log -1 --format="%%h %%ad %%s" --date=short 1>"%TEMP%\acesys-ver.txt" 2>nul
 set "VERLINE="
-if exist "%TEMP%\acesys-ver.txt" set /p VERLINE=<"%TEMP%\acesys-ver.txt"
+for /f "delims=" %%V in ('git --no-pager log -1 --pretty^=format:"%%h %%ad %%s" --date^=short 2^>nul') do set "VERLINE=%%V"
+if not defined VERLINE for /f "delims=" %%V in ('git --no-pager log -1 --oneline 2^>nul') do set "VERLINE=%%V"
 if defined VERLINE echo [acesys] !VERLINE!
 
 :run_serve
