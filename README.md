@@ -33,8 +33,78 @@ Local Windows Setup (v1) remains optional fallback — see open PR #1 packaging.
 
 ## Every day you use the agent (local lab)
 
-Double-click **`start.bat`** → open `http://127.0.0.1:3000/playground`.
+Double-click **`start.bat`** (or `serve.bat` / `serve.cmd`) → open `http://127.0.0.1:3000/playground`.
 
 On the VPS, protect playground/MCP (Nginx bearer and/or loopback+VPN); do not expose unauthenticated.
 
 No re-init. No manual `npx` chain unless you change code.
+
+### Conferir a versao em execucao
+
+```bat
+npm run version
+```
+
+Tambem aparece no log de startup do `serve.bat` / `start.bat`. Mostra o commit (`hash data assunto`) e se `HEAD` bate com `origin/main`.
+
+## Atualizar o playground local
+
+Atualizacao completa (git + npm + reinicio do servico Windows `AcesysBase` se instalado):
+
+```bat
+update.bat
+```
+
+Simular sem alterar nada:
+
+```bat
+update.bat /dry-run
+```
+
+Log em `logs\update.log`. O script copia a si mesmo para `%TEMP%` antes de rodar (sobrevive se o stash tocar o working tree) e **nao** coloca `update.bat` / `serve.*` / `start.bat` no stash; se o bootstrap tiver staged esses arquivos, faz `git reset -q` neles. O script nao mexe em `.env`, `logs\` nem `.agent-serve\`. Alteracoes locais em arquivos **rastreados** sao guardadas com `git stash` automatico (depois: `git stash list` / `git stash pop`).
+
+### Bootstrap em uma linha (ainda nao tem `update.bat`)
+
+No `cmd` dentro da pasta do clone (qualquer branch local):
+
+```bat
+git fetch origin && git checkout origin/main -- update.bat && update.bat
+```
+
+Isso puxa so o `update.bat` de `origin/main` e ja roda a atualizacao (faz merge/pull do restante).
+
+### Auto-update ao subir o playground (opcional)
+
+No `.env` (padrao desligado):
+
+```env
+ACESYS_AUTO_UPDATE=true
+```
+
+Antes de subir, `serve.bat` / `serve.cmd` / `start.bat` rodam `update.bat /auto` (so fetch + pull/merge seguro, com timeout; se offline, sobe mesmo assim). Para npm + reinicio de servico, continue usando `update.bat` completo.
+
+### Agendar no Agendador de Tarefas (Windows)
+
+1. Abra **Agendador de Tarefas** → Criar Tarefa Basica.
+2. Disparador: diario (ou ao fazer logon).
+3. Acao: Iniciar programa
+   - Programa: `C:\acesys-base\update.bat`
+   - Iniciar em: `C:\acesys-base`
+4. Se o servico `AcesysBase` (NSSM) estiver instalado, marque **Executar com privilegios mais altos** para o reinicio do servico funcionar.
+
+### Voltar atras
+
+```bat
+git fetch origin
+git log -5 --oneline
+git reset --hard <commit>
+```
+
+Se o update tiver criado stash das suas edicoes locais:
+
+```bat
+git stash list
+git stash pop
+```
+
+`git reset --hard` descarta mudancas **rastreadas** nao commitadas; `.env` / `logs\` / `.agent-serve\` continuam intactos (ignorados pelo git).
