@@ -1,3 +1,28 @@
 @echo off
-cd /d C:\acesys-base
+setlocal EnableExtensions EnableDelayedExpansion
+cd /d "%~dp0"
+
+REM Optional auto-update (ACESYS_AUTO_UPDATE=true in .env). Default off.
+set "ACESYS_AUTO_UPDATE=false"
+if exist "%~dp0.env" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%~dp0.env") do (
+    if /I "%%~A"=="ACESYS_AUTO_UPDATE" set "ACESYS_AUTO_UPDATE=%%~B"
+  )
+)
+if /I "!ACESYS_AUTO_UPDATE!"=="true" (
+  if exist "%~dp0update.bat" (
+    echo [acesys] ACESYS_AUTO_UPDATE=true - update leve antes de subir...
+    call "%~dp0update.bat" /auto
+  ) else (
+    echo [acesys] ACESYS_AUTO_UPDATE=true mas update.bat ausente - pulando.
+  )
+)
+
+echo [acesys] versao:
+node "%~dp0tools\print-version.mjs" 2>nul
+if errorlevel 1 (
+  for /f "delims=" %%V in ('git log -1 --format^="%%h %%ad %%s" --date^=short 2^>nul') do echo [acesys] %%V
+)
+
 npx --yes "@grok/agent-sdk@0.3.0" serve --dir . --mode single --dev
+endlocal
