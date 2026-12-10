@@ -11,6 +11,11 @@ export type FbConfig = {
   lowercase_keys?: boolean;
 };
 
+export type ExecuteWriteResult = {
+  affectedRows: number | null;
+  rows: unknown[] | null;
+};
+
 const KV_KEY = "acesys.fb.config";
 
 export async function saveConfig(
@@ -26,6 +31,35 @@ export async function loadConfig(
   const value = await ctx.host.kv.get(KV_KEY);
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as FbConfig;
+}
+
+function withTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Firebird ${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    work.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 export function query<T = Record<string, unknown>>(
@@ -65,4 +99,49 @@ export function query<T = Record<string, unknown>>(
       });
     });
   });
+}
+
+/**
+ * Run one write/DDL statement in an explicit transaction and commit on success.
+ * Returns affectedRows when the driver reports them (withMeta).
+ */
+export async function executeWrite(
+  config: FbConfig,
+  sql: string,
+  params: unknown[] = [],
+): Promise<ExecuteWriteResult> {
+  const timeoutMs = sqlTimeoutMs();
+  return withTimeout(
+    (async () => {
+      const db = await Firebird.attachAsync(config);
+      try {
+        const meta = await db.withTransaction(async (tx) => {
+          return await tx.executeAsync(sql, params, { withMeta: true });
+        });
+        const affected =
+          meta && typeof meta === "object" && "affectedRows" in meta
+            ? Number((meta as { affectedRows: number }).affectedRows)
+            : null;
+        const rawRows =
+          meta && typeof meta === "object" && "rows" in meta
+            ? (meta as { rows: unknown }).rows
+            : null;
+        let rows: unknown[] | null = null;
+        if (Array.isArray(rawRows)) rows = rawRows;
+        else if (rawRows != null && typeof rawRows === "object") {
+          rows = [rawRows];
+        }
+        return {
+          affectedRows: Number.isFinite(affected) ? affected : null,
+          rows,
+        };
+      } finally {
+        await new Promise<void>((resolve) => {
+          db.detach(() => resolve());
+        });
+      }
+    })(),
+    timeoutMs,
+    "execute",
+  );
 }
