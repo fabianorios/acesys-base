@@ -20,7 +20,16 @@ Local Windows Setup (v1) remains optional fallback — see open PR #1 packaging.
 
 - By default **`ACESYS_SQL_REQUIRE_APPROVAL=false`**: `fb_query` / `fb_list_tables` / `fb_describe_table` run without a playground Approve click (local v1 and VPS v2).
 - To bring HITL back: set `ACESYS_SQL_REQUIRE_APPROVAL=true` in `.env` and restart the agent.
-- Independent of approval, host code still enforces **read-only SQL** (SELECT / WITH…SELECT only; DML/DDL blocked), **row cap** (`maxRows` ≤ 500), and **query timeout** (`ACESYS_SQL_TIMEOUT_MS`, default 30s). Prefer the Firebird **SELECT-only** user (`acesys_ro`).
+- Independent of approval, host code still enforces **read-only SQL** on `fb_query` (SELECT / WITH…SELECT only; DML/DDL blocked), **row cap** (`maxRows` ≤ 500), and **query timeout** (`ACESYS_SQL_TIMEOUT_MS`, default 30s). Prefer the Firebird **SELECT-only** user (`acesys_ro`).
+
+#### Optional write SQL (`fb_execute`)
+
+- Default **`ACESYS_SQL_ALLOW_WRITE=false`**: agent stays read-only; `fb_execute` refuses writes.
+- To enable writes: set `ACESYS_SQL_ALLOW_WRITE=true`, restart, and connect with a Firebird user that has **write** grants (not `acesys_ro`). Prefer a **dedicated write user** and a **backup** before running DML/DDL.
+- `fb_query` stays read-only. `fb_execute` runs **one** statement per call (no `;` batches), commits on success, returns `affectedRows` when available, and keeps the same timeout.
+- HITL for writes only: `ACESYS_SQL_WRITE_REQUIRE_APPROVAL=true` (or the global approval flag).
+- Admin still blocked unless `ACESYS_SQL_ALLOW_ADMIN=true`: `DROP`/`CREATE DATABASE`, `CONNECT`, `CREATE`/`ALTER`/`DROP USER`, `GRANT`/`REVOKE`.
+- Audit trail (no passwords): each write attempt is appended as NDJSON to `logs/sql-audit.log` (rotates by size; override with `ACESYS_SQL_AUDIT_LOG`).
 
 ## Every day you use the agent (local lab)
 
