@@ -1,0 +1,7 @@
+# Exemplo — copie para /etc/nginx/acesys-bearer.inc (fora do git).
+# Inclua DENTRO do bloco location / do vhost erpbase (após o map).
+# if é limitado no nginx; use só para este gate simples de bearer.
+
+if ($acesys_bearer_ok != 1) {
+    return 401;
+}

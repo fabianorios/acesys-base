@@ -1,0 +1,16 @@
+# Exemplo — NÃO commitar o arquivo real com token.
+# Copie para /etc/nginx/acesys-bearer.map e ajuste o Bearer.
+# O map precisa estar no contexto http {} (ou ser incluído de conf.d).
+#
+#   sudo cp ops/vps/acesys-bearer.map.example /etc/nginx/acesys-bearer.map
+#   # edite o token; chmod 640; chgrp www-data
+#
+# Depois descomente no nginx-erpbase.conf:
+#   include /etc/nginx/acesys-bearer.map;
+# e no location /:
+#   include /etc/nginx/acesys-bearer.inc;
+
+map $http_authorization $acesys_bearer_ok {
+    default 0;
+    "Bearer REPLACE_WITH_LONG_RANDOM_TOKEN" 1;
+}
