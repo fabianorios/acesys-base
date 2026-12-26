@@ -1,0 +1,25 @@
+[Unit]
+Description=Portal de consultas Acesys
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=portal-consultas
+Group=portal-consultas
+WorkingDirectory=/opt/portal-consultas
+EnvironmentFile=/etc/portal-consultas/portal.env
+ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning src/server.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/portal-consultas
+MemoryMax=1G
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

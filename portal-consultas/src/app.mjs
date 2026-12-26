@@ -1,15 +1,20 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { readFileSync, mkdirSync, chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAcesys, publicRecord } from './acesys.mjs';
+import { createAcesys, publicRecord, encodeId, parseSearch } from './acesys.mjs';
 import { PRODUCTS, allowedProduct, createSimulatedProviders, includedProtests } from './providers.mjs';
-import { demoCompanies, demoUsers, DEMO_PASSWORD } from './demo.mjs';
+import { demoCompanies, demoUsers, demoAdmin, DEMO_PASSWORD } from './demo.mjs';
+import { createVault, vaultFromEnv, fullAccess, financialAccess, PROFILES, isProduction } from './security.mjs';
+import { createBilling, initBilling } from './billing.mjs';
+import { createAccounts, initAccounts } from './accounts.mjs';
+import { createRealProviders, providerMode, UFS } from './real-providers.mjs';
+import { localDay, startOfDay, localMonth, validDay } from './time.mjs';
 import {
   HttpError, fail, sha256, now, hashPassword, verifyPassword, sign, verifySignature,
-  documentType, monthStart, isObject, isMoney,
+  documentType, monthStart, isObject, isMoney, normalizeDocument,
 } from './util.mjs';
 
 const portalDir = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,6 +60,8 @@ function validateConfig(e) {
   onlyKeys(e, [
     'evento_id', 'tipo', 'erp_cliente_id', 'versao', 'vigente_desde', 'ativo',
     'produtos', 'limite_mensal_centavos', 'faturamento',
+    'permitir_nao_cadastrados', 'mensalidade_centavos', 'franquias',
+    'limite_diario_centavos', 'alerta_saldo_centavos',
   ], 'Configuração');
   if (!Number.isSafeInteger(e.versao) || e.versao < 1 || typeof e.ativo !== 'boolean') {
     fail(400, 'ENTRADA_INVALIDA', 'Versão ou situação da configuração inválida.');
@@ -65,9 +72,13 @@ function validateConfig(e) {
   }
   const seen = new Set();
   for (const p of e.produtos) {
-    onlyKeys(p, ['produto', 'preco_centavos', 'limite_mensal_centavos'], 'Produto');
+    onlyKeys(p, ['produto', 'preco_centavos', 'limite_mensal_centavos', 'usar_preco_padrao'], 'Produto');
     if (!productExists(p.produto) || seen.has(p.produto) || !isMoney(p.preco_centavos)) {
       fail(400, 'ENTRADA_INVALIDA', 'Produto ou preço inválido.');
+    }
+    // O ERP envia o preço já resolvido; este campo apenas identifica sua origem.
+    if (p.usar_preco_padrao !== undefined && typeof p.usar_preco_padrao !== 'boolean') {
+      fail(400, 'ENTRADA_INVALIDA', 'Origem do preço inválida.');
     }
     if (p.limite_mensal_centavos !== undefined && p.limite_mensal_centavos !== null && !isMoney(p.limite_mensal_centavos)) {
       fail(400, 'ENTRADA_INVALIDA', 'Limite mensal do produto inválido.');
@@ -80,8 +91,28 @@ function validateConfig(e) {
   const b = e.faturamento;
   onlyKeys(b, [
     'modalidade', 'meio', 'limite_credito_centavos', 'dia_fechamento', 'dia_vencimento',
-    'contato_cobranca', 'emissao', 'centro_custo',
+    'contato_cobranca', 'emissao', 'centro_custo', 'nfse',
   ], 'Faturamento');
+  if (e.permitir_nao_cadastrados !== undefined && typeof e.permitir_nao_cadastrados !== 'boolean') {
+    fail(400, 'ENTRADA_INVALIDA', 'permitir_nao_cadastrados deve ser verdadeiro ou falso.');
+  }
+  if (e.mensalidade_centavos !== undefined && !isMoney(e.mensalidade_centavos)) {
+    fail(400, 'ENTRADA_INVALIDA', 'Mensalidade inválida.');
+  }
+  for (const k of ['limite_diario_centavos', 'alerta_saldo_centavos']) {
+    if (e[k] !== undefined && e[k] !== null && !isMoney(e[k])) fail(400, 'ENTRADA_INVALIDA', `${k} inválido.`);
+  }
+  if (e.franquias !== undefined) {
+    if (!isObject(e.franquias)) fail(400, 'ENTRADA_INVALIDA', 'Franquias inválidas.');
+    for (const [p, n] of Object.entries(e.franquias)) {
+      if (!productExists(p) || !Number.isSafeInteger(n) || n < 0 || n > 1_000_000_000) {
+        fail(400, 'ENTRADA_INVALIDA', 'Franquia inválida.');
+      }
+    }
+  }
+  if (e.faturamento?.nfse !== undefined && !['manual', 'pagamento', 'consumo'].includes(e.faturamento.nfse)) {
+    fail(400, 'ENTRADA_INVALIDA', 'Momento de emissão da NFS-e inválido.');
+  }
   if (!['pre_pago', 'pos_pago'].includes(b.modalidade) || !['pix', 'boleto'].includes(b.meio)) {
     fail(400, 'ENTRADA_INVALIDA', 'Modalidade ou meio de faturamento inválido.');
   }
@@ -124,7 +155,7 @@ export function openDatabase(path) {
     CREATE TABLE IF NOT EXISTS usuarios (
       id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
       email TEXT NOT NULL UNIQUE, nome TEXT NOT NULL, senha TEXT NOT NULL,
-      perfil TEXT NOT NULL CHECK(perfil IN ('completo','cadastral'))
+      perfil TEXT NOT NULL CHECK(perfil IN ('administrador','completo','cadastral'))
     );
     CREATE TABLE IF NOT EXISTS sessoes (
       token TEXT PRIMARY KEY, usuario_id TEXT NOT NULL REFERENCES usuarios(id),
@@ -165,11 +196,41 @@ export function openDatabase(path) {
       expira INTEGER NOT NULL, dados TEXT NOT NULL, PRIMARY KEY(empresa_id, chave)
     );
   `);
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='usuarios'").get()?.sql ?? '';
+  if (!schema.includes("'administrador'")) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE usuarios_nova (
+          id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+          email TEXT NOT NULL UNIQUE, nome TEXT NOT NULL, senha TEXT NOT NULL,
+          perfil TEXT NOT NULL CHECK(perfil IN ('administrador','completo','cadastral'))
+        );
+        INSERT INTO usuarios_nova(id,empresa_id,email,nome,senha,perfil)
+          SELECT id,empresa_id,email,nome,senha,perfil FROM usuarios;
+        DROP TABLE usuarios;
+        ALTER TABLE usuarios_nova RENAME TO usuarios;
+        COMMIT;
+      `);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      db.close();
+      throw err;
+    } finally {
+      try { db.exec('PRAGMA foreign_keys = ON'); } catch {}
+    }
+  }
+  initBilling(db);
+  initAccounts(db);
   return db;
 }
 
 export function createApp(options = {}) {
   const demo = options.demo === true;
+  const env = options.env ?? {};
+  const production = !demo && isProduction(env);
+  const now = () => options.clock ? new Date(options.clock()).toISOString() : new Date().toISOString();
   const companiesList = options.companies ?? (demo ? demoCompanies() : []);
   const companies = new Map();
   const erpIds = new Set();
@@ -184,18 +245,29 @@ export function createApp(options = {}) {
     erpIds.add(c.erp_cliente_id);
   }
 
-  const db = openDatabase(options.dbPath ?? ':memory:');
+  const db = options.database ?? openDatabase(options.dbPath ?? ':memory:');
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
+  let transactionDepth = 0;
   function transaction(work) {
-    db.exec('BEGIN IMMEDIATE');
+    const nested = transactionDepth > 0;
+    const savepoint = `sp_${transactionDepth}`;
+    db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+    transactionDepth++;
     try {
       const result = work();
-      db.exec('COMMIT');
+      db.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
+      transactionDepth--;
       return result;
     } catch (err) {
-      db.exec('ROLLBACK');
+      if (nested) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } else {
+        db.exec('ROLLBACK');
+      }
+      transactionDepth--;
       throw err;
     }
   }
@@ -213,9 +285,83 @@ export function createApp(options = {}) {
     throw new Error('PORTAL_ERP_SECRET deve ter pelo menos 32 caracteres.');
   }
 
-  const acesys = options.acesys ?? createAcesys({ env: options.env ?? process.env });
-  const providers = options.providers ?? createSimulatedProviders({ delayMs: options.delayMs ?? 350 });
+  let vault;
+  try {
+    const key = options.encryptionKey ?? env.PORTAL_ENCRYPTION_KEY;
+    vault = key ? vaultFromEnv(env, key) : createVault(null);
+    if (production && !vault.enabled) throw new Error('Defina PORTAL_ENCRYPTION_KEY para executar em produção.');
+    if (demo && !vault.enabled) {
+      // Demo-only key, kept separately from persistent demo data.
+      if (options.dbPath && options.dbPath !== ':memory:') {
+        const keyPath = `${options.dbPath}.demo-key`;
+        if (!existsSync(keyPath)) {
+          const hasEncrypted = one("SELECT valor FROM meta WHERE chave='criptografia'");
+          if (hasEncrypted) throw new Error('Chave de demonstração ausente.');
+          writeFileSync(keyPath, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+        }
+        vault = createVault(readFileSync(keyPath, 'utf8').trim());
+      } else {
+        vault = createVault(randomBytes(32));
+      }
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
+  const readConsultation = (cid, id) => {
+    const row = one('SELECT dados FROM consultas WHERE id=? AND empresa_id=?', id, cid);
+    return row ? vault.unpack(row.dados, 'consultas') : null;
+  };
+  const consultations = (cid, start = null, end = null) => {
+    const rows = start && end
+      ? all('SELECT dados FROM consultas WHERE empresa_id=? AND criado>=? AND criado<?', cid, start, end)
+      : all('SELECT dados FROM consultas WHERE empresa_id=?', cid);
+    return rows.map((r) => vault.unpack(r.dados, 'consultas'));
+  };
+
+  function getSecret(name) {
+    const direct = (options.env ?? process.env)[name];
+    if (direct) return direct;
+    const row = one('SELECT dados FROM segredos WHERE nome=?', name);
+    return row ? vault.decrypt(row.dados, `segredos:${name}`) : undefined;
+  }
+  const secretEnv = new Proxy({}, {
+    get(_target, name) {
+      if (typeof name !== 'string') return undefined;
+      return getSecret(name);
+    },
+  });
+
+  let providerModeValue;
+  let providers;
+  let acesys;
+  try {
+    providerModeValue = providerMode(env, demo);
+    if (production && options.providers && !options.providers.real) {
+      throw new Error('Fornecedores simulados não são permitidos em produção.');
+    }
+    acesys = options.acesys ?? createAcesys({ env: secretEnv });
+    providers = options.providers ?? (providerModeValue === 'real'
+      ? createRealProviders({
+        env, secret: getSecret, fetch: options.providerFetch, now,
+        recordAttempt(a) {
+          run(`INSERT INTO tentativas_fornecedor(id,empresa_id,consulta_id,fornecedor,produto,status,custo,protocolo,duracao,criado)
+            VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          a.id, a.empresa_id, a.consulta_id ?? null, a.fornecedor, a.produto, a.status, a.custo, a.protocolo, a.duracao, a.criado);
+        },
+        finishAttempt(a) {
+          run('UPDATE tentativas_fornecedor SET status=?,custo=?,protocolo=?,duracao=? WHERE id=?',
+            a.status, a.custo, a.protocolo, a.duracao, a.id);
+        },
+      })
+      : createSimulatedProviders({ delayMs: options.delayMs ?? 350 }));
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   const pending = new Set();
+  const deliveries = new Set();
   const limits = new Map();
   const dummyPassword = hashPassword(randomBytes(16).toString('hex'));
 
@@ -245,7 +391,7 @@ export function createApp(options = {}) {
     if (!companies.has(empresa_id)) throw new Error('Empresa não encontrada.');
     if (!validString(email, 254) || !/^[^\s@]+@[^\s@]+$/.test(email)) throw new Error('E-mail inválido.');
     if (typeof senha !== 'string' || senha.length < 8 || senha.length > 256) throw new Error('A senha deve ter entre 8 e 256 caracteres.');
-    if (!['completo', 'cadastral'].includes(perfil)) throw new Error('Perfil inválido.');
+    if (!PROFILES.includes(perfil)) throw new Error('Perfil inválido.');
     const id = randomUUID();
     run('INSERT INTO usuarios(id,empresa_id,email,nome,senha,perfil) VALUES(?,?,?,?,?,?)',
       id, empresa_id, email.trim().toLowerCase(), nome || email, hashPassword(senha), perfil);
@@ -253,13 +399,13 @@ export function createApp(options = {}) {
   }
 
   function saveConsultation(c) {
-    run('UPDATE consultas SET dados=? WHERE id=? AND empresa_id=?', JSON.stringify(c), c.id, c.empresa_id);
+    run('UPDATE consultas SET dados=? WHERE id=? AND empresa_id=?', vault.pack(c, 'consultas'), c.id, c.empresa_id);
   }
 
   function settle(c) {
     transaction(() => {
       const stored = one('SELECT dados FROM consultas WHERE id=? AND empresa_id=?', c.id, c.empresa_id);
-      if (!stored || JSON.parse(stored.dados).status !== 'em_processamento') return;
+      if (!stored || vault.unpack(stored.dados, 'consultas').status !== 'em_processamento') return;
       let charged = 0;
       for (const item of Object.values(c.itens)) {
         if (item.status === 'pendente') {
@@ -267,6 +413,7 @@ export function createApp(options = {}) {
           item.erro = 'Consulta interrompida. O valor foi liberado.';
         }
         item.cobrado_centavos = success(item) && !item.incluido_no_serasa && !item.cache ? item.preco_centavos : 0;
+        if (item.franquia) item.franquia_utilizada = Boolean(success(item) && !item.incluido_no_serasa && !item.cache);
         charged += item.cobrado_centavos;
       }
       const reserved = c.cobranca.reservado_centavos;
@@ -288,7 +435,54 @@ export function createApp(options = {}) {
     });
   }
 
+  function migrateEncryption() {
+    const marker = one("SELECT valor FROM meta WHERE chave='criptografia'");
+    if (!vault.enabled) {
+      if (marker) throw new Error('Este banco contém dados criptografados. Defina PORTAL_ENCRYPTION_KEY.');
+      return;
+    }
+    const tables = [
+      ['consultas', 'dados', ['id']],
+      ['orcamentos', 'dados', ['id']],
+      ['cache', 'dados', ['empresa_id', 'chave']],
+      ['cobrancas', 'dados', ['id']],
+      ['financeiro_registros', 'dados', ['empresa_id', 'tipo', 'id']],
+      ['saida_erp', 'dados', ['id']],
+      ['convites', 'dados', ['id']],
+      ['documentos_avulsos', 'dados', ['id']],
+      ['mfa', 'segredo', ['usuario_id']],
+      ['segredos', 'dados', ['nome']],
+      ['usuarios_extras', 'cadastro_restrito', ['usuario_id']],
+    ];
+    let changed = false;
+    db.exec('PRAGMA secure_delete = ON');
+    transaction(() => {
+      for (const [table, column, keys] of tables) {
+        for (const row of all(`SELECT ${[...keys, column].join(',')} FROM ${table}`)) {
+          const value = row[column];
+          if (value == null) continue;
+          const context = table === 'mfa' ? `mfa:${row.usuario_id}`
+            : table === 'segredos' ? `segredos:${row.nome}` : table;
+          if (vault.isEncrypted(value) && value.split(':')[2] === vault.id) {
+            // Verify that the configured key can decrypt existing data.
+            vault.decrypt(value, context);
+            continue;
+          }
+          const plain = vault.decrypt(value, context);
+          run(`UPDATE ${table} SET ${column}=? WHERE ${keys.map((k) => `${k}=?`).join(' AND ')}`,
+            vault.encrypt(plain, context), ...keys.map((k) => row[k]));
+          changed = true;
+        }
+      }
+      run("INSERT INTO meta(chave,valor) VALUES('criptografia',?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor", vault.id);
+    });
+    if (changed && !db.postgres) {
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
+    }
+  }
+
   try {
+    migrateEncryption();
     transaction(() => {
       run("INSERT OR IGNORE INTO meta(chave,valor) VALUES('modo',?)", mode);
       for (const c of companies.values()) {
@@ -313,14 +507,26 @@ export function createApp(options = {}) {
         run("INSERT INTO meta(chave,valor) VALUES('demo_inicializado','1')");
       }
     });
+    if (demo && !one("SELECT valor FROM meta WHERE chave='demo_admin_inicializado'")) {
+      transaction(() => {
+        if (companies.has(demoAdmin.empresa_id) && !one('SELECT id FROM usuarios WHERE email=?', demoAdmin.email)) {
+          createUser({ ...demoAdmin, senha: DEMO_PASSWORD });
+        }
+        run("INSERT INTO meta(chave,valor) VALUES('demo_admin_inicializado','1')");
+      });
+    }
     for (const row of options.recover === false ? [] : all('SELECT dados FROM consultas')) {
-      const c = JSON.parse(row.dados);
+      const c = vault.unpack(row.dados, 'consultas');
       if (c.status === 'em_processamento') {
         // Interrupted consultations are fully refunded; no partial result was finalized.
         for (const item of Object.values(c.itens)) {
+          const uncertain = providers.real && item.status === 'pendente' && !item.cache;
           c.itens[item.produto] = {
             produto: item.produto, preco_centavos: item.preco_centavos,
-            status: 'falhou', erro: 'Consulta interrompida pela reinicialização. Nenhum valor foi cobrado.',
+            status: uncertain ? 'em_verificacao' : 'falhou',
+            erro: uncertain
+              ? 'Consulta interrompida pela reinicialização. O fornecedor será verificado; nenhum valor foi cobrado.'
+              : 'Consulta interrompida pela reinicialização. Nenhum valor foi cobrado.',
           };
         }
         settle(c);
@@ -355,7 +561,7 @@ export function createApp(options = {}) {
 
   function cacheKey(product, r) {
     return sha256(JSON.stringify([
-      'v1', product, r.documento, r.uf ?? null,
+      providers.real ? 'v2-real' : 'v1', product, r.documento, r.uf ?? null,
       product === 'receita_cpf' ? r.data_nascimento ?? null : null,
       product === 'sintegra' ? r.inscricao_estadual ?? null : null,
     ]));
@@ -363,15 +569,19 @@ export function createApp(options = {}) {
 
   function cached(companyId, product, r) {
     const row = one('SELECT dados,expira FROM cache WHERE empresa_id=? AND chave=?', companyId, cacheKey(product, r));
-    if (!row || row.expira <= Date.now()) return null;
-    return { ...JSON.parse(row.dados), cache: true };
+    if (!row || row.expira <= Date.parse(now())) return null;
+    const result = vault.unpack(row.dados, 'cache');
+    if (providers.real && result.simulado) return null;
+    return { ...result, cache: true };
   }
 
   function putCache(companyId, product, r, result) {
     const ttl = product === 'receita_cnpj_base' ? 7 * 24 * 3600_000 : 24 * 3600_000;
+    const disabled = String(env.PORTAL_CACHE_DISABLED ?? '').split(',').map((s) => s.trim());
+    if (disabled.includes(product) || disabled.includes('todos')) return;
     run(`INSERT INTO cache(empresa_id,chave,expira,dados) VALUES(?,?,?,?)
       ON CONFLICT(empresa_id,chave) DO UPDATE SET expira=excluded.expira,dados=excluded.dados`,
-      companyId, cacheKey(product, r), Date.parse(result.consultado_em) + ttl, JSON.stringify(result));
+      companyId, cacheKey(product, r), Date.parse(result.consultado_em) + ttl, vault.pack(result, 'cache'));
   }
 
   function checkProduct(product, r, config, user) {
@@ -385,15 +595,20 @@ export function createApp(options = {}) {
     if (p.tipo && p.tipo !== type) fail(400, 'ENTRADA_INVALIDA', `${p.nome} não se aplica a este documento.`);
     if (product === 'sintegra' && !r.uf) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui UF para consultar o Sintegra.');
     if (product === 'receita_cpf' && !r.data_nascimento) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui data de nascimento para consultar o CPF.');
+    if (providers.real && !providers.available(product, r, user.empresa_id) && !cached(user.empresa_id, product, r)) {
+      fail(503, 'FORNECEDOR_INDISPONIVEL', `${p.nome} está indisponível para este documento. Nenhum valor foi cobrado.`);
+    }
     return configured;
   }
 
-  function monthlyUsage(companyId) {
-    const rows = all('SELECT dados FROM consultas WHERE empresa_id=? AND criado>=?', companyId, monthStart());
+  function usageSince(companyId, start, userId = null) {
+    const rows = all('SELECT dados FROM consultas WHERE empresa_id=? AND criado>=?', companyId, start);
     let total = 0;
     const products = {};
     for (const row of rows) {
-      const c = JSON.parse(row.dados);
+      const c = vault.unpack(row.dados, 'consultas');
+      if (userId && c.usuario_id !== userId) continue;
+      if (c.estornada) continue;
       for (const item of Object.values(c.itens)) {
         const value = c.status === 'em_processamento' ? item.preco_centavos : (item.cobrado_centavos ?? 0);
         total += value;
@@ -401,6 +616,13 @@ export function createApp(options = {}) {
       }
     }
     return { total, products };
+  }
+
+  function monthlyUsage(companyId, userId = null) {
+    return usageSince(companyId, monthStart(new Date(now())), userId);
+  }
+  function dailyUsage(companyId, userId = null) {
+    return usageSince(companyId, startOfDay(localDay(now())), userId);
   }
 
   function walletView(companyId) {
@@ -414,11 +636,17 @@ export function createApp(options = {}) {
       pospago_usado_centavos: w.pospago_usado,
       consumo_mensal_centavos: monthlyUsage(companyId).total,
       limite_mensal_centavos: config?.limite_mensal_centavos ?? null,
+      consumo_diario_centavos: dailyUsage(companyId).total,
+      limite_diario_centavos: config?.limite_diario_centavos ?? null,
+      divida_estorno_centavos: billing.adjustments(companyId).divida,
+      bloqueado: billing.adjustments(companyId).divida > 0,
+      alertas: billing.alerts(companyId),
     };
   }
 
   function canView(c, user) {
-    return user.perfil === 'completo' || !Object.keys(c.itens).some((p) => PRODUCTS[p]?.credito);
+    if (user.cadastro_restrito && (c.cadastro_id !== user.cadastro_restrito || c.usuario_id !== user.id)) return false;
+    return fullAccess(user) || !Object.keys(c.itens).some((p) => PRODUCTS[p]?.credito);
   }
 
   function consultationView(c, user) {
@@ -426,8 +654,52 @@ export function createApp(options = {}) {
     delete out.empresa_id;
     delete out.usuario_id;
     delete out.fingerprint;
-    if (user.perfil !== 'completo') delete out.cadastro.referencias_bancarias;
+    if (out.cadastro && !fullAccess(user)) delete out.cadastro.referencias_bancarias;
     return out;
+  }
+
+  function configAt(cid, instant) {
+    const row = one(
+      'SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde<=? ORDER BY versao DESC LIMIT 1',
+      cid, instant,
+    );
+    return row ? JSON.parse(row.dados) : null;
+  }
+
+  let billing;
+  try {
+    billing = createBilling({
+      one, all, run, transaction, companies, vault, env, demo, erpSecret,
+      currentConfig, configAt, wallet, ledger, readConsultation,
+      writeConsultation: saveConsultation, consultations, now, fetch: options.erpFetch,
+    });
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
+  for (const cid of companies.keys()) billing.initialize(cid);
+
+  async function getRecord(company, id, user) {
+    if (user.cadastro_restrito && id !== user.cadastro_restrito) {
+      fail(404, 'NAO_ENCONTRADO', 'Cadastro não encontrado nesta empresa.');
+    }
+    if (typeof id === 'string' && id.startsWith('avulso_')) {
+      const config = requireConfig(company.id);
+      if (!config.permitir_nao_cadastrados || user.cadastro_restrito) {
+        fail(403, 'SEM_PERMISSAO', 'A consulta de documentos não cadastrados não está liberada.');
+      }
+      const row = one('SELECT * FROM documentos_avulsos WHERE id=? AND empresa_id=? AND usuario_id=?', id, company.id, user.id);
+      if (!row) fail(404, 'NAO_ENCONTRADO', 'Cadastro não encontrado nesta empresa.');
+      const r = vault.unpack(row.dados, 'documentos_avulsos');
+      // Confirm that the company's Acesys installation is available before using an external document.
+      const found = await acesys.search(company, { tipo: 'documento', valor: r.documento }, user);
+      if (found.resultados.length) {
+        fail(409, 'CADASTRO_ALTERADO', 'Este documento agora está cadastrado no Acesys. Busque novamente o cadastro.');
+      }
+      return r;
+    }
+    return acesys.get(company, id, user);
   }
 
   function receiveEvent(raw, timestamp, signature) {
@@ -442,6 +714,7 @@ export function createApp(options = {}) {
     const company = [...companies.values()].find((c) => c.erp_cliente_id === e.erp_cliente_id);
     if (!company) fail(404, 'NAO_ENCONTRADO', 'Cliente do ERP não vinculado a uma empresa do portal.');
     const hash = sha256(raw);
+    if (e.tipo === 'conciliacao.consultar') return billing.reconcile(company.id, e);
 
     return transaction(() => {
       const previous = one('SELECT * FROM eventos WHERE id=?', e.evento_id);
@@ -460,44 +733,22 @@ export function createApp(options = {}) {
           response = { status: 'ignorado', motivo: 'versao_antiga', versao: config.versao, ultima_versao: latest };
         } else {
           saveConfig(company.id, config);
+          if (currentConfig(company.id)) billing.initialize(company.id);
           response = {
             status: config.vigente_desde > now() ? 'agendado' : 'aplicado',
             versao: config.versao,
           };
         }
-      } else if (e.tipo === 'pagamento.confirmado') {
-        onlyKeys(e, ['evento_id', 'tipo', 'erp_cliente_id', 'pagamento_id', 'valor_pago_centavos', 'modalidade'], 'Pagamento');
-        if (!validString(e.pagamento_id, 120) || !isMoney(e.valor_pago_centavos) || e.valor_pago_centavos === 0 ||
-            !['pre_pago', 'pos_pago'].includes(e.modalidade)) {
-          fail(400, 'ENTRADA_INVALIDA', 'Pagamento inválido.');
-        }
-        const data = JSON.stringify({ valor: e.valor_pago_centavos, modalidade: e.modalidade });
-        const paid = one('SELECT dados FROM pagamentos WHERE empresa_id=? AND pagamento_id=?', company.id, e.pagamento_id);
-        if (paid) {
-          if (paid.dados !== data) fail(409, 'PAGAMENTO_CONFLITANTE', 'Pagamento já registrado com outro conteúdo.');
-          response = { status: 'duplicado', pagamento_id: e.pagamento_id };
-        } else {
-          const w = wallet(company.id);
-          if (e.modalidade === 'pre_pago') {
-            if (w.saldo + e.valor_pago_centavos > 1_000_000_000_000) fail(400, 'ENTRADA_INVALIDA', 'Saldo excede o limite permitido.');
-            run('UPDATE empresas SET saldo=saldo+? WHERE id=?', e.valor_pago_centavos, company.id);
-            ledger(company.id, 'recarga', e.valor_pago_centavos, 'pre_pago', null, 'Pagamento confirmado pelo ERP AHR');
-          } else {
-            if (e.valor_pago_centavos > w.pospago_usado) fail(409, 'PAGAMENTO_EXCEDENTE', 'Pagamento maior que o valor pós-pago em aberto.');
-            run('UPDATE empresas SET pospago_usado=pospago_usado-? WHERE id=?', e.valor_pago_centavos, company.id);
-            ledger(company.id, 'pagamento', e.valor_pago_centavos, 'pos_pago', null, 'Pagamento pós-pago confirmado pelo ERP AHR');
-          }
-          run('INSERT INTO pagamentos(empresa_id,pagamento_id,dados) VALUES(?,?,?)', company.id, e.pagamento_id, data);
-          response = { status: 'aplicado', pagamento_id: e.pagamento_id };
-        }
       } else {
-        fail(400, 'ENTRADA_INVALIDA', 'Tipo de evento não suportado.');
+        response = billing.receive(company.id, e);
       }
       run('INSERT INTO eventos(id,empresa_id,hash,resposta,criado) VALUES(?,?,?,?,?)',
         e.evento_id, company.id, hash, JSON.stringify(response), now());
       return response;
     });
   }
+
+  const inFlight = new Map();
 
   async function processConsultation(c, r) {
     const companyId = c.empresa_id;
@@ -508,16 +759,34 @@ export function createApp(options = {}) {
         if (item.cache) {
           result = item.resultado_cache;
         } else {
-          result = await providers.consultar(product, r);
+          const key = `${companyId}:${cacheKey(product, r)}`;
+          const shared = c.modo !== 'atualizar' ? inFlight.get(key) : null;
+          if (shared) {
+            result = { ...structuredClone(await shared), cache: true };
+          } else {
+            const promise = Promise.resolve().then(() => providers.consultar(product, r, {
+              empresa_id: companyId, consulta_id: c.id,
+            }));
+            if (c.modo !== 'atualizar') inFlight.set(key, promise);
+            try {
+              result = await promise;
+            } finally {
+              if (inFlight.get(key) === promise) inFlight.delete(key);
+            }
+          }
           if (!success(result) || !isObject(result.dados)) throw new Error('Resposta inválida.');
-          putCache(companyId, product, r, result);
+          if (providers.real && result.simulado) throw new Error('Resposta simulada não permitida.');
+          if (!result.cache) putCache(companyId, product, r, result);
         }
         delete item.resultado_cache;
         Object.assign(item, structuredClone(result));
-      } catch {
+      } catch (err) {
         delete item.resultado_cache;
-        item.status = 'falhou';
-        item.erro = 'O fornecedor não entregou este resultado. Este bloco não será cobrado.';
+        const uncertain = err?.kind === 'incerto';
+        item.status = uncertain ? 'em_verificacao' : 'falhou';
+        item.erro = uncertain
+          ? 'Não foi possível confirmar o resultado do fornecedor. Este bloco não será cobrado e não será repetido automaticamente.'
+          : 'O fornecedor não entregou este resultado. Este bloco não será cobrado.';
         const previous = cached(companyId, product, r);
         if (previous) item.anterior = { ...previous, desatualizado: true };
       }
@@ -537,6 +806,11 @@ export function createApp(options = {}) {
             delete c.itens.protestos.resultado_cache;
             Object.assign(c.itens.protestos, included);
             putCache(companyId, 'protestos', r, included);
+            saveConsultation(c);
+          } else if (c.itens.serasa.status === 'em_verificacao') {
+            delete c.itens.protestos.resultado_cache;
+            c.itens.protestos.status = 'em_verificacao';
+            c.itens.protestos.erro = 'O resultado do Serasa está em verificação. Os protestos não foram consultados novamente e não serão cobrados.';
             saveConsultation(c);
           } else {
             await execute('protestos');
@@ -594,7 +868,8 @@ export function createApp(options = {}) {
     const s = one(`SELECT s.*,u.empresa_id,u.email,u.nome,u.perfil,u.id
       FROM sessoes s JOIN usuarios u ON u.id=s.usuario_id WHERE s.token=?`, hash);
     const t = Date.now();
-    if (!s || t - s.ultimo > 30 * 60_000 || t - s.criado > 8 * 3600_000 || !companies.has(s.empresa_id)) {
+    if (!s || t - s.ultimo > 30 * 60_000 || t - s.criado > 8 * 3600_000 || !companies.has(s.empresa_id) ||
+        !accounts.extras(s.id).ativo) {
       if (s) run('DELETE FROM sessoes WHERE token=?', hash);
       fail(401, 'NAO_AUTENTICADO', 'Sua sessão expirou. Entre novamente.');
     }
@@ -603,7 +878,58 @@ export function createApp(options = {}) {
       fail(409, 'SESSAO_ALTERADA', 'A sessão foi alterada em outra aba. Entre novamente.');
     }
     run('UPDATE sessoes SET ultimo=? WHERE token=?', t, hash);
-    return { id: s.id, empresa_id: s.empresa_id, email: s.email, nome: s.nome, perfil: s.perfil };
+    return accounts.enrich({ id: s.id, empresa_id: s.empresa_id, email: s.email, nome: s.nome, perfil: s.perfil });
+  }
+
+  const accounts = createAccounts({
+    one, all, run, transaction, vault, companies, now, demo, production, rateLimit,
+    getRegistered: (company, id, user) => acesys.get(company, id, user),
+  });
+
+  function retention() {
+    return transaction(() => {
+      const t = Date.parse(now());
+      const cutoff = new Date(t - 90 * 24 * 3600_000).toISOString();
+      const auditDate = new Date(t);
+      auditDate.setUTCMonth(auditDate.getUTCMonth() - 12);
+      let removed = 0;
+      for (const row of all('SELECT id,empresa_id,orcamento_id,dados FROM consultas WHERE criado<?', cutoff)) {
+        const c = vault.unpack(row.dados, 'consultas');
+        if (c.status === 'em_processamento' || c.dados_excluidos) continue;
+        const retained = {
+          id: c.id, empresa_id: c.empresa_id, usuario_id: c.usuario_id,
+          criado_em: c.criado_em, finalizado_em: c.finalizado_em,
+          status: c.status, modalidade: c.modalidade,
+          versao_configuracao: c.versao_configuracao,
+          cobranca: c.cobranca, dados_excluidos: true,
+          cadastro: { nome: 'Dados excluídos após o período de retenção', documento: '', numero: '' },
+          itens: Object.fromEntries(Object.entries(c.itens).map(([p, i]) => [p, {
+            produto: p, status: i.status, preco_centavos: i.preco_centavos,
+            cobrado_centavos: i.cobrado_centavos ?? 0,
+            ...(i.cache ? { cache: true } : {}),
+            ...(i.incluido_no_serasa ? { incluido_no_serasa: true } : {}),
+            ...(i.franquia ? { franquia: true, franquia_utilizada: Boolean(i.franquia_utilizada) } : {}),
+          }])),
+          ...(c.fechamento_id ? { fechamento_id: c.fechamento_id } : {}),
+          ...(c.estornada ? { estornada: true, estorno: c.estorno } : {}),
+          ...(c.pago_legado_centavos ? { pago_legado_centavos: c.pago_legado_centavos } : {}),
+        };
+        saveConsultation(retained);
+        run('UPDATE orcamentos SET dados=? WHERE id=?', vault.pack({ expira_em: cutoff, dados_excluidos: true }, 'orcamentos'), row.orcamento_id);
+        removed++;
+      }
+      run('DELETE FROM cache WHERE expira<=?', t);
+      run('DELETE FROM documentos_avulsos WHERE criado<?', cutoff);
+      run('DELETE FROM auditoria WHERE criado<?', auditDate.toISOString());
+      run('DELETE FROM convites WHERE expira<=?', t);
+      run('DELETE FROM sessoes WHERE ultimo<? OR criado<?', t - 30 * 60_000, t - 8 * 3600_000);
+      run('DELETE FROM sessoes_mfa WHERE token NOT IN (SELECT token FROM sessoes)');
+      for (const row of all('SELECT id,dados FROM orcamentos WHERE id NOT IN (SELECT orcamento_id FROM consultas)')) {
+        const q = vault.unpack(row.dados, 'orcamentos');
+        if (!q.expira_em || q.expira_em < now()) run('DELETE FROM orcamentos WHERE id=?', row.id);
+      }
+      return { consultas_excluidas: removed };
+    });
   }
 
   function setCookie(res, value, maxAge) {
@@ -614,6 +940,7 @@ export function createApp(options = {}) {
     '/': ['index.html', 'text/html; charset=utf-8'],
     '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
+    '/gestao.js': ['gestao.js', 'text/javascript; charset=utf-8'],
   };
 
   async function handle(req, res) {
@@ -640,6 +967,15 @@ export function createApp(options = {}) {
         res.end(readFileSync(join(portalDir, 'public', file)));
         return;
       }
+      if (method === 'GET' && (path === '/api/v1/health' || path === '/health')) {
+        try {
+          one('SELECT 1 AS ok');
+          return send(200, { status: 'ok' });
+        } catch {
+          return send(503, { status: 'indisponivel' });
+        }
+      }
+
       if (method === 'GET' && path === '/api/v1/publico') {
         return send(200, {
           demo,
@@ -678,8 +1014,12 @@ export function createApp(options = {}) {
         rateLimit(`login:${req.socket.remoteAddress}:${email}`, 10, 5 * 60_000);
         const user = one('SELECT * FROM usuarios WHERE email=?', email);
         const valid = verifyPassword(body.senha, user?.senha ?? dummyPassword);
-        if (!user || !valid || !companies.has(user.empresa_id)) fail(401, 'NAO_AUTENTICADO', 'E-mail ou senha incorretos.');
+        if (!user || !valid || !companies.has(user.empresa_id) || !accounts.extras(user.id).ativo) {
+          if (user) accounts.audit(user.empresa_id, user.id, 'login.falhou');
+          fail(401, 'NAO_AUTENTICADO', 'E-mail ou senha incorretos.');
+        }
         limits.delete(`login:${req.socket.remoteAddress}:${email}`);
+        accounts.audit(user.empresa_id, user.id, 'login.senha_verificada');
         const old = cookieToken(req);
         if (old) run('DELETE FROM sessoes WHERE token=?', sha256(old));
         const token = randomBytes(32).toString('hex');
@@ -690,9 +1030,19 @@ export function createApp(options = {}) {
         return send(200, { ok: true });
       }
 
+      if (method === 'POST' && path === '/api/v1/auth/convite') {
+        rateLimit(`convite:${req.socket.remoteAddress}`, 20, 5 * 60_000);
+        return send(200, accounts.acceptInvitation(body));
+      }
+
       if (method === 'POST' && path === '/api/v1/auth/logout') {
         const token = cookieToken(req);
-        if (token) run('DELETE FROM sessoes WHERE token=?', sha256(token));
+        if (token) {
+          const session = one('SELECT s.usuario_id,u.empresa_id FROM sessoes s JOIN usuarios u ON u.id=s.usuario_id WHERE s.token=?', sha256(token));
+          if (session) accounts.audit(session.empresa_id, session.usuario_id, 'logout');
+          run('DELETE FROM sessoes WHERE token=?', sha256(token));
+          run('DELETE FROM sessoes_mfa WHERE token=?', sha256(token));
+        }
         setCookie(res, '', 0);
         return send(200, { ok: true });
       }
@@ -700,19 +1050,172 @@ export function createApp(options = {}) {
       const user = authenticate(req);
       const company = companies.get(user.empresa_id);
       const cid = company.id;
+      const tokenHash = sha256(cookieToken(req));
+
+      if (path === '/api/v1/auth/mfa' || path.startsWith('/api/v1/auth/mfa/')) {
+        const rotate = () => {
+          const token = randomBytes(32).toString('hex');
+          const hash = sha256(token);
+          transaction(() => {
+            const session = one('SELECT * FROM sessoes WHERE token=?', tokenHash);
+            if (!session) fail(401, 'NAO_AUTENTICADO', 'Sua sessão expirou. Entre novamente.');
+            run('DELETE FROM sessoes WHERE token=?', tokenHash);
+            run('DELETE FROM sessoes_mfa WHERE token=?', tokenHash);
+            run('INSERT INTO sessoes(token,usuario_id,criado,ultimo) VALUES(?,?,?,?)', hash, user.id, session.criado, Date.now());
+            run('INSERT INTO sessoes_mfa(token,verificado) VALUES(?,1)', hash);
+          });
+          setCookie(res, token, 8 * 3600);
+        };
+        return send(200, accounts.mfaRoute(user, method, path, body, tokenHash, rotate));
+      }
+      if (accounts.mfaStatus(user, tokenHash).pendente) {
+        fail(403, 'MFA_NECESSARIO', 'Confirme ou configure a autenticação em duas etapas para continuar.');
+      }
+
+      const accountResponse = await accounts.userRoute(user, company, method, path, body);
+      if (accountResponse !== undefined) return send(200, accountResponse);
+
+      const requireFinance = () => {
+        if (!financialAccess(user)) fail(403, 'SEM_PERMISSAO', 'Seu usuário não tem permissão para acessar os dados financeiros da empresa.');
+      };
+      const dispatch = () => {
+        if (billing.enabled && options.background !== false) {
+          // Delivery is also retried by the server timer.
+          const task = Promise.resolve().then(() => billing.flush()).catch(() => {
+            console.error('Falha ao enviar eventos ao ERP AHR.');
+          });
+          deliveries.add(task);
+          task.finally(() => deliveries.delete(task));
+        }
+      };
+
+      if (method === 'GET' && path === '/api/v1/faturamento') {
+        requireFinance();
+        const data = billing.overview(cid, url.searchParams.get('mes') ?? localMonth(now()));
+        // Supplier costs are internal operating information for the ERP.
+        delete data.resumo.custos;
+        return send(200, data);
+      }
+      if (method === 'POST' && path === '/api/v1/carteira/recargas') {
+        requireFinance();
+        rateLimit(`recarga:${user.id}`, 20);
+        const result = billing.requestTopup(cid, user, body, req.headers['idempotency-key']);
+        accounts.audit(cid, user.id, 'recarga.solicitada', result.id);
+        dispatch();
+        return send(201, result);
+      }
+      const topup = path.match(/^\/api\/v1\/carteira\/recargas\/([^/]+)$/);
+      if (method === 'GET' && topup) {
+        requireFinance();
+        const c = billing.getCharge(cid, topup[1]);
+        if (c.tipo !== 'recarga') fail(404, 'NAO_ENCONTRADO', 'Recarga não encontrada.');
+        return send(200, billing.view(c));
+      }
+      if (method === 'POST' && path === '/api/v1/faturamento/fechamentos') {
+        requireFinance();
+        const result = billing.manualClose(cid, body.periodo);
+        accounts.audit(cid, user.id, 'fechamento.solicitado', result.fechamento.id);
+        dispatch();
+        return send(200, result);
+      }
+      if (method === 'POST' && path === '/api/v1/faturamento/resumo') {
+        requireFinance();
+        const result = billing.sendSummary(cid, body.mes);
+        delete result.resumo.custos;
+        accounts.audit(cid, user.id, 'resumo.enviado', result.evento_id);
+        dispatch();
+        return send(200, result);
+      }
+      if (method === 'POST' && path === '/api/v1/faturamento/reenviar') {
+        if (user.perfil !== 'administrador') fail(403, 'SEM_PERMISSAO', 'Somente o administrador pode reenviar eventos.');
+        billing.retry(cid);
+        accounts.audit(cid, user.id, 'integracao.reenvio');
+        dispatch();
+        return send(200, { ok: true });
+      }
+
+      if (demo && billing.enabled && method === 'POST' &&
+          ['/api/v1/demo/cobranca', '/api/v1/demo/documentos', '/api/v1/demo/erp'].includes(path)) {
+        fail(409, 'INTEGRACAO_ATIVA', 'O portal está integrado ao ERP AHR. Faça esta operação no ERP.');
+      }
+
+      if (demo && method === 'POST' && path === '/api/v1/demo/cobranca') {
+        requireFinance();
+        const c = billing.getCharge(cid, body.referencia);
+        let e;
+        const common = { evento_id: randomUUID(), erp_cliente_id: company.erp_cliente_id };
+        if (body.acao === 'pagar') {
+          e = {
+            ...common, tipo: 'pagamento.confirmado', pagamento_id: randomUUID(),
+            valor_pago_centavos: c.valor_centavos - (c.pago_centavos ?? 0),
+            modalidade: c.modalidade, referencia: c.id,
+          };
+        } else if (body.acao === 'cancelar') {
+          e = { ...common, tipo: 'cobranca.cancelada', referencia: c.id, motivo: 'Cancelamento fictício' };
+        } else if (body.acao === 'nfse') {
+          e = { ...common, tipo: 'nfse.emitida', referencia: c.id, numero: `DEMO-${c.id.slice(0, 8)}`, valor_centavos: c.valor_centavos };
+        } else if (body.acao === 'estornar') {
+          const rows = all("SELECT pagamento_id,dados FROM pagamentos WHERE empresa_id=?", cid);
+          const payment = rows.find((r) => JSON.parse(r.dados).referencia === c.id);
+          if (!payment) fail(409, 'PAGAMENTO_INVALIDO', 'Pagamento não encontrado.');
+          e = {
+            ...common, tipo: 'pagamento.estornado', estorno_id: randomUUID(),
+            pagamento_id: payment.pagamento_id, referencia: c.id,
+            valor_centavos: JSON.parse(payment.dados).valor, motivo: 'Estorno fictício',
+          };
+        } else {
+          fail(400, 'ENTRADA_INVALIDA', 'Ação de demonstração inválida.');
+        }
+        const raw = Buffer.from(JSON.stringify(e));
+        const timestamp = new Date().toISOString();
+        return send(200, receiveEvent(raw, timestamp, sign(erpSecret, timestamp, raw)));
+      }
+
+      if (demo && method === 'POST' && path === '/api/v1/demo/documentos') {
+        requireFinance();
+        const latest = one('SELECT dados FROM configuracoes WHERE empresa_id=? ORDER BY versao DESC LIMIT 1', cid);
+        const config = latest ? JSON.parse(latest.dados) : demoConfig(company);
+        const e = {
+          ...config, evento_id: randomUUID(), versao: config.versao + 1, vigente_desde: now(),
+          permitir_nao_cadastrados: body.permitir === true,
+        };
+        const raw = Buffer.from(JSON.stringify(e));
+        const timestamp = new Date().toISOString();
+        return send(200, receiveEvent(raw, timestamp, sign(erpSecret, timestamp, raw)));
+      }
 
       if (method === 'GET' && path === '/api/v1/me') {
         const config = currentConfig(cid);
         const future = all('SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde>? ORDER BY versao DESC', cid, now())
           .map((r) => JSON.parse(r.dados))
           .filter((c) => !config || c.versao > config.versao);
+        const finance = financialAccess(user);
+        let visibleConfig = config;
+        if (config && !finance) {
+          visibleConfig = {
+            versao: config.versao, ativo: config.ativo, vigente_desde: config.vigente_desde,
+            produtos: config.produtos.map(({ produto, preco_centavos }) => ({ produto, preco_centavos })),
+            faturamento: { modalidade: config.faturamento.modalidade, meio: config.faturamento.meio },
+            permitir_nao_cadastrados: Boolean(config.permitir_nao_cadastrados && !user.cadastro_restrito),
+          };
+        }
         return send(200, {
-          usuario: { nome: user.nome, email: user.email, perfil: user.perfil },
+          usuario: {
+            id: user.id, nome: user.nome, email: user.email, perfil: user.perfil,
+            cadastro_restrito: user.cadastro_restrito,
+            limite_diario_centavos: user.limite_diario_centavos,
+            limite_mensal_centavos: user.limite_mensal_centavos,
+          },
           empresa: { id: cid, nome: company.nome, fonte: company.fonte.tipo },
           demo,
-          configuracao: config,
-          configuracoes_agendadas: future.map((c) => ({ versao: c.versao, vigente_desde: c.vigente_desde })),
-          carteira: walletView(cid),
+          integracao_erp: billing.enabled,
+          fornecedores: providers.real ? 'real' : 'simulado',
+          acesso_financeiro: finance,
+          configuracao: visibleConfig,
+          configuracoes_agendadas: finance ? future.map((c) => ({ versao: c.versao, vigente_desde: c.vigente_desde })) : [],
+          carteira: finance ? walletView(cid) : {
+            restrita: true, modalidade: config?.faturamento.modalidade ?? null,
+          },
           produtos: Object.entries(PRODUCTS).map(([id, p]) => {
             const configured = config?.produtos.find((x) => x.produto === id);
             return {
@@ -720,10 +1223,13 @@ export function createApp(options = {}) {
               credito: Boolean(p.credito),
               liberado: Boolean(config?.ativo && configured && allowedProduct(id, user)),
               preco_centavos: configured?.preco_centavos ?? null,
+              franquia_restante: config?.franquias?.[id] ? billing.franchiseAvailable(cid, id, config) : 0,
             };
           }),
           ...(demo && company.fonte.tipo === 'demo' ? {
-            exemplos: company.fonte.registros.map((r) => ({
+            exemplos: company.fonte.registros
+              .filter((r) => !user.cadastro_restrito || encodeId(r) === user.cadastro_restrito)
+              .map((r) => ({
               numero: r.numero, nome: r.nome, cadastro: r.cadastro,
               documento: publicRecord(r, user).documento,
               falha: Boolean(r.falha_simulada),
@@ -734,8 +1240,41 @@ export function createApp(options = {}) {
 
       if (method === 'POST' && path === '/api/v1/cadastros/busca') {
         rateLimit(`busca:${user.id}`, options.searchLimit ?? 60);
-        requireConfig(cid);
-        const result = await acesys.search(company, body, user);
+        rateLimit(`busca-empresa:${cid}`, options.companySearchLimit ?? 600);
+        const config = requireConfig(cid);
+        let result;
+        if (user.cadastro_restrito) {
+          const criteria = parseSearch(body);
+          const r = await acesys.get(company, user.cadastro_restrito, user);
+          const matches = (!criteria.cadastro || criteria.cadastro === r.cadastro) &&
+            (criteria.tipo === 'documento' ? normalizeDocument(r.documento) === criteria.valor : String(r.numero) === criteria.valor);
+          result = { resultados: matches ? [r] : [], limite_atingido: false };
+        } else {
+          result = await acesys.search(company, body, user);
+        }
+        accounts.audit(cid, user.id, 'cadastro.busca');
+        if (!result.resultados.length && body.tipo === 'documento' && config.permitir_nao_cadastrados && !user.cadastro_restrito) {
+          const documento = normalizeDocument(body.valor);
+          const uf = body.uf ? String(body.uf).trim().toUpperCase() : null;
+          const nascimento = body.data_nascimento || null;
+          if (uf && !UFS.includes(uf)) fail(400, 'ENTRADA_INVALIDA', 'UF inválida.');
+          if (nascimento && (!validDay(nascimento) || nascimento > localDay(now()))) {
+            fail(400, 'ENTRADA_INVALIDA', 'Data de nascimento inválida.');
+          }
+          const r = {
+            fonte: 'nao_cadastrado', cadastro: 'nao_cadastrado', numero: '', filial: null,
+            documento, nome: 'Documento não cadastrado no Acesys', uf,
+            data_nascimento: nascimento, inscricao_estadual: null,
+            referencias_comerciais: [], referencias_bancarias: [],
+          };
+          const id = `avulso_${randomUUID()}`;
+          run('INSERT INTO documentos_avulsos(id,empresa_id,usuario_id,dados,criado) VALUES(?,?,?,?,?)',
+            id, cid, user.id, vault.pack(r, 'documentos_avulsos'), now());
+          return send(200, {
+            resultados: [{ ...publicRecord(r, user), cadastro_id: id, nao_cadastrado: true }],
+            limite_atingido: false,
+          });
+        }
         return send(200, {
           resultados: result.resultados.map((r) => publicRecord(r, user)),
           limite_atingido: result.limite_atingido,
@@ -754,15 +1293,17 @@ export function createApp(options = {}) {
         if (!['usar_cache', 'atualizar'].includes(modo)) fail(400, 'ENTRADA_INVALIDA', 'Modo de consulta inválido.');
         const purposes = ['analise_credito', 'atualizacao_cadastral', 'execucao_contrato'];
         if (!purposes.includes(body.finalidade)) fail(400, 'ENTRADA_INVALIDA', 'Selecione a finalidade da consulta.');
-        const r = await acesys.get(company, body.cadastro_id, user);
+        const r = await getRecord(company, body.cadastro_id, user);
         const config = requireConfig(cid);
         const items = products.map((product) => {
           const p = checkProduct(product, r, config, user);
           const hit = modo === 'usar_cache' ? cached(cid, product, r) : null;
+          const franchise = !hit && billing.franchiseAvailable(cid, product, config) > 0;
           return {
             produto: product,
             origem_prevista: hit ? 'cache' : 'nova',
-            preco_centavos: hit ? 0 : p.preco_centavos,
+            preco_centavos: hit || franchise ? 0 : p.preco_centavos,
+            ...(franchise ? { franquia: true } : {}),
             ...(hit ? { consultado_em: hit.consultado_em } : {}),
           };
         });
@@ -774,15 +1315,21 @@ export function createApp(options = {}) {
           modalidade: config.faturamento.modalidade,
           modo,
           finalidade: body.finalidade,
-          expira_em: new Date(Date.now() + 10 * 60_000).toISOString(),
+          expira_em: new Date(Date.parse(now()) + 10 * 60_000).toISOString(),
           itens: items,
           total_maximo_centavos: items.reduce((s, i) => s + i.preco_centavos, 0),
         };
-        run('DELETE FROM orcamentos WHERE json_extract(dados,\'$.expira_em\')<? AND id NOT IN (SELECT orcamento_id FROM consultas)', now());
+        for (const row of all('SELECT id,dados FROM orcamentos WHERE empresa_id=? AND id NOT IN (SELECT orcamento_id FROM consultas)', cid)) {
+          const old = vault.unpack(row.dados, 'orcamentos');
+          if (!old.expira_em || old.expira_em < now()) run('DELETE FROM orcamentos WHERE id=?', row.id);
+        }
         run('INSERT INTO orcamentos(id,empresa_id,usuario_id,dados) VALUES(?,?,?,?)',
-          quote.orcamento_id, cid, user.id, JSON.stringify(quote));
+          quote.orcamento_id, cid, user.id, vault.pack(quote, 'orcamentos'));
         const { fingerprint: _, ...visible } = quote;
-        return send(201, { ...visible, saldo_disponivel_centavos: available(cid, config) });
+        return send(201, {
+          ...visible,
+          ...(financialAccess(user) ? { saldo_disponivel_centavos: available(cid, config) } : {}),
+        });
       }
 
       if (method === 'POST' && path === '/api/v1/consultas') {
@@ -796,12 +1343,12 @@ export function createApp(options = {}) {
             if (row.orcamento_id !== body.orcamento_id || row.usuario_id !== user.id) {
               fail(409, 'IDEMPOTENCIA_CONFLITANTE', 'Esta chave já foi usada para outra consulta.');
             }
-            return JSON.parse(row.dados);
+            return vault.unpack(row.dados, 'consultas');
           }
           const used = one('SELECT * FROM consultas WHERE empresa_id=? AND orcamento_id=?', cid, body.orcamento_id);
           if (used) {
             if (used.usuario_id !== user.id) fail(409, 'ORCAMENTO_UTILIZADO', 'Este orçamento já foi utilizado.');
-            return JSON.parse(used.dados);
+            return vault.unpack(used.dados, 'consultas');
           }
           return null;
         };
@@ -814,16 +1361,16 @@ export function createApp(options = {}) {
 
         const row = one('SELECT dados FROM orcamentos WHERE id=? AND empresa_id=? AND usuario_id=?', body.orcamento_id, cid, user.id);
         if (!row) fail(404, 'NAO_ENCONTRADO', 'Orçamento não encontrado.');
-        const quote = JSON.parse(row.dados);
-        if (Date.parse(quote.expira_em) <= Date.now()) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
+        const quote = vault.unpack(row.dados, 'orcamentos');
+        if (Date.parse(quote.expira_em) <= Date.parse(now())) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
         requireConfig(cid);
-        const r = await acesys.get(company, quote.cadastro_id, user);
+        const r = await getRecord(company, quote.cadastro_id, user);
 
         const c = transaction(() => {
           const repeated = existing();
           if (repeated) return { repeated };
           const config = requireConfig(cid);
-          if (Date.parse(quote.expira_em) <= Date.now()) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
+          if (Date.parse(quote.expira_em) <= Date.parse(now())) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
           if (fingerprint(r) !== quote.fingerprint) fail(409, 'CADASTRO_ALTERADO', 'O cadastro mudou no Acesys. Busque novamente e gere outro orçamento.');
           if (config.versao !== quote.versao_configuracao) fail(409, 'CONFIGURACAO_ALTERADA', 'As condições de faturamento mudaram. Gere um novo orçamento.');
 
@@ -834,15 +1381,33 @@ export function createApp(options = {}) {
             if (q.origem_prevista === 'cache' && !hit) {
               fail(409, 'ORCAMENTO_EXPIRADO', 'Um resultado armazenado expirou. Gere um novo orçamento.');
             }
+            if (!hit && q.franquia && billing.franchiseAvailable(cid, q.produto, config) <= 0) {
+              fail(409, 'FRANQUIA_ESGOTADA', 'A franquia deste produto foi utilizada. Gere um novo orçamento.');
+            }
             items[q.produto] = {
               produto: q.produto, status: 'pendente',
               preco_centavos: hit ? 0 : q.preco_centavos,
               cache: Boolean(hit),
+              ...(!hit && q.franquia ? { franquia: true } : {}),
               ...(hit ? { resultado_cache: hit } : {}),
             };
           }
           const total = Object.values(items).reduce((s, i) => s + i.preco_centavos, 0);
+          if (total > 0 && billing.adjustments(cid).divida > 0) {
+            fail(402, 'CARTEIRA_BLOQUEADA', 'Há uma dívida decorrente de estorno. Regularize-a para realizar novas consultas pagas.');
+          }
           if (available(cid, config) < total) fail(402, 'SALDO_INSUFICIENTE', 'Saldo ou limite de crédito insuficiente para esta consulta.');
+          const freshUser = accounts.extras(user.id);
+          if (!freshUser.ativo) fail(403, 'SEM_PERMISSAO', 'Usuário desativado.');
+          for (const [limit, usage, code, label] of [
+            [config.limite_diario_centavos, () => dailyUsage(cid), 'LIMITE_DIARIO', 'limite diário de gastos da empresa'],
+            [freshUser.limite_diario_centavos, () => dailyUsage(cid, user.id), 'LIMITE_USUARIO', 'limite diário do usuário'],
+            [freshUser.limite_mensal_centavos, () => monthlyUsage(cid, user.id), 'LIMITE_USUARIO', 'limite mensal do usuário'],
+          ]) {
+            if (limit != null && total > 0 && usage().total + total > limit) {
+              fail(402, code, `Esta consulta excede o ${label}.`);
+            }
+          }
           const usage = monthlyUsage(cid);
           if (config.limite_mensal_centavos !== null && usage.total + total > config.limite_mensal_centavos) {
             fail(402, 'LIMITE_MENSAL', 'Esta consulta excede o limite mensal de gastos da empresa.');
@@ -866,12 +1431,14 @@ export function createApp(options = {}) {
             criado_em: now(), status: 'em_processamento',
             finalidade: quote.finalidade, modalidade,
             versao_configuracao: config.versao,
+            modo: quote.modo,
             itens: items,
             cobranca: { reservado_centavos: total, cobrado_centavos: 0, liberado_centavos: 0 },
           };
           run('INSERT INTO consultas(id,empresa_id,usuario_id,orcamento_id,chave,criado,dados) VALUES(?,?,?,?,?,?,?)',
-            consultation.id, cid, user.id, quote.orcamento_id, key, consultation.criado_em, JSON.stringify(consultation));
+            consultation.id, cid, user.id, quote.orcamento_id, key, consultation.criado_em, vault.pack(consultation, 'consultas'));
           if (total) ledger(cid, 'reserva', total, modalidade, consultation.id, 'Reserva para consulta');
+          accounts.audit(cid, user.id, 'consulta.criada', consultation.id);
           return { consultation };
         });
         if (c.repeated) return respond(c.repeated);
@@ -885,7 +1452,7 @@ export function createApp(options = {}) {
         if (!Number.isSafeInteger(page) || page < 1 || page > 100000) fail(400, 'ENTRADA_INVALIDA', 'Página inválida.');
         // Filter permissions before pagination.
         const rows = all('SELECT dados FROM consultas WHERE empresa_id=? ORDER BY criado DESC, rowid DESC', cid);
-        const visible = rows.map((r) => JSON.parse(r.dados)).filter((c) => canView(c, user));
+        const visible = rows.map((r) => vault.unpack(r.dados, 'consultas')).filter((c) => canView(c, user));
         const start = (page - 1) * 20;
         return send(200, {
           consultas: visible.slice(start, start + 20).map((c) => {
@@ -894,6 +1461,7 @@ export function createApp(options = {}) {
               id: v.id, criado_em: v.criado_em, status: v.status,
               cadastro: { nome: v.cadastro.nome, documento: v.cadastro.documento, numero: v.cadastro.numero },
               produtos: Object.keys(v.itens), cobranca: v.cobranca,
+              ...(v.estornada ? { estornada: true } : {}),
             };
           }),
           pagina: page,
@@ -904,24 +1472,27 @@ export function createApp(options = {}) {
       const detail = path.match(/^\/api\/v1\/consultas\/([^/]+)$/);
       if (method === 'GET' && detail) {
         const row = one('SELECT dados FROM consultas WHERE id=? AND empresa_id=?', detail[1], cid);
-        const c = row ? JSON.parse(row.dados) : null;
+        const c = row ? vault.unpack(row.dados, 'consultas') : null;
         if (!c || !canView(c, user)) fail(404, 'NAO_ENCONTRADO', 'Consulta não encontrada.');
+        if (c.status !== 'em_processamento') accounts.audit(cid, user.id, 'consulta.visualizada', c.id);
         const v = consultationView(c, user);
         for (const item of Object.values(v.itens)) delete item.resultado_cache;
         return send(200, v);
       }
 
       if (method === 'GET' && path === '/api/v1/carteira') {
+        requireFinance();
         return send(200, walletView(cid));
       }
       if (method === 'GET' && path === '/api/v1/carteira/lancamentos') {
+        requireFinance();
         return send(200, {
           lancamentos: all('SELECT id,tipo,valor,modalidade,consulta_id,descricao,criado FROM lancamentos WHERE empresa_id=? ORDER BY id DESC LIMIT 100', cid),
         });
       }
 
       if (demo && method === 'POST' && path === '/api/v1/demo/erp') {
-        if (user.perfil !== 'completo') fail(403, 'SEM_PERMISSAO', 'Seu usuário não pode simular alterações do ERP.');
+        if (!financialAccess(user)) fail(403, 'SEM_PERMISSAO', 'Seu usuário não pode simular alterações do ERP.');
         let event;
         if (body.acao === 'creditar') {
           const w = wallet(cid);
@@ -986,10 +1557,53 @@ export function createApp(options = {}) {
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
 
+  let timer = null;
+  let maintenanceRunning = false;
+  let lastRetention = 0;
+  async function maintenance() {
+    if (maintenanceRunning) return;
+    maintenanceRunning = true;
+    try {
+      billing.tick();
+      if (Date.now() - lastRetention >= 3600_000) {
+        retention();
+        lastRetention = Date.now();
+      }
+      await billing.flush();
+    } catch (err) {
+      console.error('Falha na manutenção do portal:', err?.name ?? 'Error');
+    } finally {
+      maintenanceRunning = false;
+    }
+  }
+
   return {
-    server, db, createUser,
-    async idle() { await Promise.all([...pending]); },
+    server, db, createUser, billing, retention,
+    startBackground() {
+      if (timer) return;
+      void maintenance();
+      timer = setInterval(() => { void maintenance(); }, 15_000);
+      timer.unref();
+    },
+    setSecret(name, value) {
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(name ?? '')) throw new Error('Nome de segredo inválido.');
+      if (!vault.enabled) throw new Error('Defina PORTAL_ENCRYPTION_KEY.');
+      if (value === null) {
+        run('DELETE FROM segredos WHERE nome=?', name);
+      } else {
+        if (typeof value !== 'string' || !value) throw new Error('Segredo vazio.');
+        run('INSERT INTO segredos(nome,dados) VALUES(?,?) ON CONFLICT(nome) DO UPDATE SET dados=excluded.dados',
+          name, vault.encrypt(value, `segredos:${name}`));
+      }
+      accounts.audit(null, null, value === null ? 'segredo.removido' : 'segredo.gravado', name);
+    },
+    async idle() {
+      await Promise.all([...pending]);
+      await Promise.all([...deliveries]);
+    },
     async close() {
+      if (timer) clearInterval(timer);
+      timer = null;
       if (server.listening) {
         await new Promise((resolve) => {
           server.close(resolve);
@@ -997,6 +1611,8 @@ export function createApp(options = {}) {
         });
       }
       await Promise.all([...pending]);
+      await Promise.all([...deliveries]);
+      await billing.close();
       db.close();
     },
   };

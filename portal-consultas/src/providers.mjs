@@ -7,10 +7,13 @@ export const PRODUCTS = {
   sintegra: { nome: 'Sintegra', descricao: 'Inscrição estadual conforme a UF do cadastro', preco: 50, fornecedor: 'BigDataCorp' },
   serasa: { nome: 'Serasa', descricao: 'Score, pendências e protestos, quando disponíveis', credito: true, preco: 1200, fornecedor: 'getByte' },
   protestos: { nome: 'Protestos', descricao: 'Protestos nacionais e data do último título', credito: true, preco: 450, fornecedor: 'Direct Data' },
+  spc: { nome: 'SPC Brasil', descricao: 'Pendências registradas no SPC Brasil', credito: true, preco: 1500, fornecedor: 'APIBrasil' },
+  boa_vista: { nome: 'Boa Vista', descricao: 'Informações de crédito da Boa Vista', credito: true, preco: 1500, fornecedor: 'getByte' },
+  quod: { nome: 'Quod', descricao: 'Informações de crédito da Quod', credito: true, preco: 400, fornecedor: 'getByte' },
 };
 
 export function allowedProduct(product, user) {
-  return user.perfil === 'completo' || !PRODUCTS[product]?.credito;
+  return ['completo', 'administrador'].includes(user.perfil) || !PRODUCTS[product]?.credito;
 }
 
 export function createSimulatedProviders({ delayMs = 350 } = {}) {
@@ -69,6 +72,14 @@ export function createSimulatedProviders({ delayMs = 350 } = {}) {
               protestos: record.protestos_separados ? { ...protestData, cobertura: 'parcial' } : protestData,
             },
           };
+        case 'spc':
+        case 'boa_vista':
+        case 'quod':
+          return {
+            ...base,
+            fonte: { spc: 'SPC Brasil', boa_vista: 'Boa Vista', quod: 'Quod' }[product],
+            dados: { possui_restricao: false, quantidade_pendencias: 0, valor_total_centavos: 0 },
+          };
         case 'protestos':
           return {
             ...base, status: protests.length ? 'sucesso' : 'nada_consta',
@@ -88,7 +99,7 @@ export function includedProtests(serasa) {
   if (p.quantidade > 0 && (!p.data_ultimo_protesto || !Array.isArray(p.titulos) || p.titulos.some((t) => !t.data))) return null;
   return {
     status: p.quantidade ? 'sucesso' : 'nada_consta',
-    simulado: true,
+    simulado: serasa.simulado !== false,
     fornecedor: serasa.fornecedor,
     fonte: serasa.fonte,
     consultado_em: serasa.consultado_em,

@@ -9,9 +9,16 @@
     "demo": "node --disable-warning=ExperimentalWarning src/server.mjs --demo",
     "start": "node --disable-warning=ExperimentalWarning src/server.mjs",
     "criar-usuario": "node --disable-warning=ExperimentalWarning src/server.mjs criar-usuario",
-    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs"
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
+    "verificar-producao": "node --disable-warning=ExperimentalWarning src/server.mjs verificar-producao",
+    "backup": "node --disable-warning=ExperimentalWarning scripts/banco.mjs backup",
+    "restaurar": "node --disable-warning=ExperimentalWarning scripts/banco.mjs restaurar",
+    "migrar-banco": "node --disable-warning=ExperimentalWarning scripts/banco.mjs migrar"
   },
   "dependencies": {
     "node-firebird": "^2.19.1"
+  },
+  "optionalDependencies": {
+    "pg": "^8.23.1"
   }
 }

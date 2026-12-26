@@ -3,6 +3,8 @@ import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.mjs';
 import { validateFirebird } from './acesys.mjs';
+import { isProduction } from './security.mjs';
+import { productionCheck } from './production.mjs';
 
 const portalDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -34,12 +36,35 @@ async function main() {
   if (!demo && !['127.0.0.1', '::1', 'localhost'].includes(host) && !secureCookies) {
     throw new Error('Para escutar fora do endereço local, use HTTPS e PORTAL_SECURE_COOKIES=true.');
   }
+  if (isProduction(process.env) || args[0] === 'verificar-producao') {
+    const check = productionCheck(process.env, companies ?? [], { demo });
+    for (const warning of check.avisos) console.warn(`Aviso: ${warning}`);
+    if (!check.ok) throw new Error(`Configuração de produção inválida:\n- ${check.erros.join('\n- ')}`);
+    if (args[0] === 'verificar-producao') {
+      console.log('Configuração de produção válida.');
+      return;
+    }
+  }
   const dbPath = resolve(process.env.PORTAL_DB ?? join(portalDir, 'data', demo ? 'demo.sqlite' : 'portal.sqlite'));
+  const maintenanceCommand = ['criar-usuario', 'gravar-segredo', 'remover-segredo', 'retencao'].includes(args[0]);
+  let database;
+  if (process.env.PORTAL_DATABASE_URL) {
+    const { PostgresDatabase, initializePostgres } = await import('./postgres.mjs');
+    const { openDatabase } = await import('./app.mjs');
+    database = new PostgresDatabase(process.env.PORTAL_DATABASE_URL, { lock: !maintenanceCommand });
+    try {
+      initializePostgres(database, openDatabase);
+    } catch (err) {
+      database.close();
+      throw err;
+    }
+  }
   const app = createApp({
-    demo, companies, dbPath,
+    demo, companies, dbPath, env: process.env,
+    ...(database ? { database } : {}),
     erpSecret: process.env.PORTAL_ERP_SECRET || undefined,
     secureCookies,
-    recover: args[0] !== 'criar-usuario',
+    recover: !maintenanceCommand,
   });
 
   if (args[0] === 'criar-usuario') {
@@ -49,7 +74,7 @@ async function main() {
       const perfil = args[3] ?? 'completo';
       const senha = process.env.PORTAL_USER_PASSWORD;
       if (!email || !empresa_id || !senha) {
-        throw new Error('Uso: defina PORTAL_USER_PASSWORD e execute node src/server.mjs criar-usuario EMAIL EMPRESA [completo|cadastral].');
+        throw new Error('Uso: defina PORTAL_USER_PASSWORD e execute node src/server.mjs criar-usuario EMAIL EMPRESA [administrador|completo|cadastral].');
       }
       app.createUser({ email, empresa_id, perfil, senha });
       console.log('Usuário criado.');
@@ -59,7 +84,28 @@ async function main() {
     return;
   }
 
+  if (['gravar-segredo', 'remover-segredo', 'retencao'].includes(args[0])) {
+    try {
+      if (args[0] === 'retencao') {
+        console.log(JSON.stringify(app.retention()));
+      } else if (args[0] === 'remover-segredo') {
+        app.setSecret(args[1], null);
+        console.log('Segredo removido.');
+      } else {
+        const chunks = [];
+        for await (const chunk of process.stdin) chunks.push(chunk);
+        const value = Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+        app.setSecret(args[1], value);
+        console.log('Segredo gravado com criptografia.');
+      }
+    } finally {
+      await app.close();
+    }
+    return;
+  }
+
   app.server.listen(port, host, () => {
+    app.startBackground();
     console.log(`Portal de consultas ${demo ? '(demonstração)' : ''}: http://${host.includes(':') ? `[${host}]` : host}:${port}`);
   });
   let closing = false;

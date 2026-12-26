@@ -57,3 +57,8 @@ export const demoUsers = [
   { email: 'beta@demo.local', nome: 'Usuário Beta', empresa_id: 'beta', perfil: 'completo' },
   { email: 'cadastral@demo.local', nome: 'Usuário Cadastral Alfa', empresa_id: 'alfa', perfil: 'cadastral' },
 ];
+
+export const demoAdmin = {
+  email: 'admin@demo.local', nome: 'Administrador Alfa', empresa_id: 'alfa', perfil: 'administrador',
+};
+demoUsers.push(demoAdmin);
