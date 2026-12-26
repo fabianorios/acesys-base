@@ -179,3 +179,15 @@ td small { display: block; color: var(--muted); margin-top: 3px; }
   td, th { padding: 10px 8px; }
   .mobile-table { min-width: 620px; }
 }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 12px; align-items: end; }
+.align-end { align-self: end; }
+input[type="date"], input[type="month"] {
+  width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid #c9d3de; border-radius: 8px;
+  background: white; color: var(--text); min-height: 43px;
+}
+.charge { border: 1px solid var(--border); border-radius: 9px; padding: 16px; margin-top: 12px; }
+.charge-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.payment-code { white-space: pre-wrap; overflow-wrap: anywhere; background: #f4f6f9; padding: 12px; border-radius: 8px; font-size: 13px; }
+.user-details { border-bottom: 1px solid var(--border); padding: 14px 0; }
+.user-details summary { cursor: pointer; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .form-grid { grid-template-columns: 1fr; } }

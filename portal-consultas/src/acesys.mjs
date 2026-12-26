@@ -78,7 +78,7 @@ export function publicRecord(r, user) {
       sintegra: r.ultima_consulta_sintegra ?? null,
     },
   };
-  if (user.perfil === 'completo') out.referencias_bancarias = r.referencias_bancarias ?? [];
+  if (['completo','administrador'].includes(user.perfil)) out.referencias_bancarias = r.referencias_bancarias ?? [];
   return out;
 }
 
@@ -286,7 +286,7 @@ export function createAcesys({ env = process.env, driver = Firebird, timeoutMs =
         }
 
         const selected = Object.entries(f.campos)
-          .filter(([key]) => key !== 'referencias_bancarias' || user.perfil === 'completo')
+          .filter(([key]) => key !== 'referencias_bancarias' || ['completo','administrador'].includes(user.perfil))
           .map(([key, col]) => `${ident(col)} AS P_${key.toUpperCase()}`);
         const w = where(conditions, params);
         const rows = await query(
@@ -304,7 +304,7 @@ export function createAcesys({ env = process.env, driver = Firebird, timeoutMs =
             ['referencias_comerciais', 'Referência'],
             ['referencias_bancarias', 'Referência'],
           ]) {
-            if (key === 'referencias_bancarias' && user.perfil !== 'completo') {
+            if (key === 'referencias_bancarias' && !['completo','administrador'].includes(user.perfil)) {
               delete r[key];
               continue;
             }

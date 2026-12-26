@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "node-firebird": "^2.19.1"
+  },
+  "optionalDependencies": {
+    "pg": "^8.23.1"
   }
 }

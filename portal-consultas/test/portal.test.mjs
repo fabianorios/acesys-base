@@ -329,7 +329,10 @@ test('reinicialização libera reservas interrompidas e separa bancos de demonst
     const w = app.db.prepare("SELECT saldo,reservado FROM empresas WHERE id='alfa'").get();
     assert.equal(w.saldo, 20000);
     assert.equal(w.reservado, 0);
-    assert.equal(JSON.parse(app.db.prepare("SELECT dados FROM consultas WHERE id='c1'").get().dados).status, 'falhou');
+    const { createVault } = await import('../src/security.mjs');
+    const { readFileSync } = await import('node:fs');
+    const vault = createVault(readFileSync(`${dbPath}.demo-key`, 'utf8').trim());
+    assert.equal(vault.unpack(app.db.prepare("SELECT dados FROM consultas WHERE id='c1'").get().dados, 'consultas').status, 'falhou');
     await app.close();
     app = null;
     assert.throws(() => createApp({ dbPath, companies: [] }), /outro modo/);
