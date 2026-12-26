@@ -1,0 +1,821 @@
+import Firebird from 'node-firebird';
+import { fail, isObject, sha256 } from './util.mjs';
+import { localMonth } from './time.mjs';
+
+const envName = /^[A-Z_][A-Z0-9_]*$/;
+const ident = (v) => {
+  if (typeof v !== 'string' || !/^[A-Za-z][A-Za-z0-9_$]{0,62}$/.test(v)) throw new Error('Identificador Firebird inválido.');
+  return v.toUpperCase();
+};
+const upper = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k.toUpperCase(), v]));
+const str = (v) => v == null ? null : Buffer.isBuffer(v) ? v.toString('utf8').trim() : String(v).trim();
+const round4 = (v) => Math.round(Number(v) * 10000) / 10000;
+const success = (i) => i && ['sucesso', 'nada_consta'].includes(i.status);
+
+export const RESULT_COLUMNS = [
+  'ID', 'EMPRESA_ID', 'CONSULTA_ID', 'TIPO', 'CADASTRO_FONTE', 'CADASTRO_NUMERO',
+  'CADASTRO_FILIAL', 'FORNECEDOR', 'STATUS', 'VERSAO_CONFIG', 'CONSULTADO_EM',
+  'EXPIRA_EM', 'RESULTADO',
+];
+export const MONTH_KEY = ['EMPRESA_ID', 'MES', 'TIPO', 'VERSAO_CONFIG', 'FORNECEDOR'];
+export const MONTH_VALUES = [
+  'QUANTIDADE', 'FRANQUIA', 'QTD_ESTORNADA', 'QTD_CACHE', 'QTD_FALHAS',
+  'VALOR_CLIENTE', 'VALOR_ESTORNADO', 'CUSTO_FORNECEDOR', 'REVISAO', 'ATUALIZADO_EM',
+];
+const insert = (table, cols) => `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
+
+export const SQL = {
+  insertResult: insert('PORTAL_RESULTADOS', RESULT_COLUMNS),
+  findResult: 'SELECT ID FROM PORTAL_RESULTADOS WHERE ID = ? AND EMPRESA_ID = ?',
+  insertMonth: insert('PORTAL_CONSUMO_MENSAL', [...MONTH_KEY, ...MONTH_VALUES]),
+  findMonth: `SELECT REVISAO FROM PORTAL_CONSUMO_MENSAL WHERE ${MONTH_KEY.map((c) => `${c} = ?`).join(' AND ')}`,
+  updateMonth: `UPDATE PORTAL_CONSUMO_MENSAL SET ${MONTH_VALUES.map((c) => `${c} = ?`).join(', ')} WHERE ${MONTH_KEY.map((c) => `${c} = ?`).join(' AND ')} AND REVISAO < ?`,
+  readMonth: `SELECT ${[...MONTH_KEY.slice(2), ...MONTH_VALUES].join(', ')} FROM PORTAL_CONSUMO_MENSAL WHERE EMPRESA_ID = ? AND MES = ? ORDER BY TIPO, VERSAO_CONFIG, FORNECEDOR`,
+  deleteExpired: 'DELETE FROM PORTAL_RESULTADOS WHERE EMPRESA_ID = ? AND EXPIRA_EM <= ?',
+  insertVersion: insert('PORTAL_VERSOES', ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'EXPIRA_EM', 'DADOS']),
+  findVersion: 'SELECT ID FROM PORTAL_VERSOES WHERE ID = ? AND EMPRESA_ID = ?',
+  deleteExpiredVersions: 'DELETE FROM PORTAL_VERSOES WHERE EMPRESA_ID = ? AND EXPIRA_EM <= ?',
+  privileges: `SELECT TRIM(p.RDB$USER) AS USUARIO, TRIM(p.RDB$RELATION_NAME) AS TABELA,
+    TRIM(p.RDB$PRIVILEGE) AS PERMISSAO, p.RDB$OBJECT_TYPE AS TIPO
+    FROM RDB$USER_PRIVILEGES p
+    LEFT JOIN RDB$RELATIONS r ON r.RDB$RELATION_NAME = p.RDB$RELATION_NAME
+    WHERE (p.RDB$USER = ? OR p.RDB$USER = 'PUBLIC')
+      AND COALESCE(r.RDB$SYSTEM_FLAG, 0) = 0`,
+  owners: `SELECT TRIM(RDB$RELATION_NAME) AS TABELA FROM RDB$RELATIONS
+    WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 AND RDB$OWNER_NAME = ?`,
+};
+
+const contentFields = ['dados', 'fonte', 'atualizado_na_fonte_em', 'atualidade'];
+
+export function validateStorage(company) {
+  const s = company.fonte?.armazenamento;
+  if (s === undefined) return;
+  if (!isObject(s)) throw new Error(`Armazenamento Acesys inválido para ${company.id}.`);
+  for (const k of Object.keys(s)) {
+    if (!['usuario_env', 'senha_env'].includes(k)) throw new Error(`Campo de armazenamento desconhecido: ${k}.`);
+  }
+  for (const k of ['usuario_env', 'senha_env']) {
+    if (typeof s[k] !== 'string' || !envName.test(s[k])) throw new Error(`Configure armazenamento.${k} para ${company.id}.`);
+  }
+  const c = company.fonte.conexao;
+  if (s.usuario_env === c.usuario_env || s.senha_env === c.senha_env) {
+    throw new Error(`Use credenciais separadas para leitura e gravação em ${company.id}.`);
+  }
+}
+
+export function initStorage(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS consumo_acesys (
+      id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+      consulta_id TEXT NOT NULL, mes TEXT NOT NULL, produto TEXT NOT NULL,
+      versao INTEGER NOT NULL, fornecedor TEXT NOT NULL,
+      quantidade INTEGER NOT NULL DEFAULT 0, franquia INTEGER NOT NULL DEFAULT 0,
+      estornada INTEGER NOT NULL DEFAULT 0, cache INTEGER NOT NULL DEFAULT 0,
+      falhas INTEGER NOT NULL DEFAULT 0, valor INTEGER NOT NULL DEFAULT 0,
+      valor_estornado INTEGER NOT NULL DEFAULT 0, custo REAL NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS consumo_acesys_mes ON consumo_acesys(mes, empresa_id);
+    CREATE TABLE IF NOT EXISTS meses_acesys (
+      empresa_id TEXT NOT NULL REFERENCES empresas(id), mes TEXT NOT NULL,
+      revisao INTEGER NOT NULL, PRIMARY KEY(empresa_id, mes)
+    );
+    CREATE TABLE IF NOT EXISTS fila_acesys (
+      id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+      tipo TEXT NOT NULL, referencia TEXT NOT NULL, dados TEXT,
+      status TEXT NOT NULL, revisao INTEGER NOT NULL DEFAULT 1,
+      tentativas INTEGER NOT NULL DEFAULT 0, proxima INTEGER NOT NULL DEFAULT 0,
+      erro TEXT, criado TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS fila_acesys_status ON fila_acesys(status, empresa_id);
+    CREATE TABLE IF NOT EXISTS demo_acesys_resultados (
+      id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+      expira TEXT NOT NULL, dados TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS demo_acesys_versoes (
+      id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+      expira TEXT NOT NULL, dados TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS demo_acesys_consumo (
+      empresa_id TEXT NOT NULL REFERENCES empresas(id), mes TEXT NOT NULL,
+      chave TEXT NOT NULL, dados TEXT NOT NULL,
+      PRIMARY KEY(empresa_id, mes, chave)
+    );
+  `);
+}
+
+function monthRow(row) {
+  const r = upper(row);
+  return {
+    produto: str(r.TIPO),
+    versao_configuracao: Number(r.VERSAO_CONFIG),
+    fornecedor: str(r.FORNECEDOR),
+    quantidade: Number(r.QUANTIDADE),
+    franquia: Number(r.FRANQUIA),
+    quantidade_estornada: Number(r.QTD_ESTORNADA),
+    cache: Number(r.QTD_CACHE),
+    falhas: Number(r.QTD_FALHAS),
+    valor_cliente_centavos: Number(r.VALOR_CLIENTE),
+    valor_estornado_centavos: Number(r.VALOR_ESTORNADO),
+    custo_centavos: round4(r.CUSTO_FORNECEDOR),
+    revisao: Number(r.REVISAO),
+  };
+}
+
+async function blobText(value) {
+  if (value == null) return null;
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  if (typeof value === 'function') {
+    return new Promise((resolve, reject) => {
+      value((err, name, event) => {
+        if (err) return reject(err);
+        const chunks = [];
+        event.on('data', (c) => chunks.push(Buffer.from(c)));
+        event.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        event.on('error', reject);
+      });
+    });
+  }
+  throw new Error('Resultado Firebird inválido.');
+}
+
+export function createStorage(ctx) {
+  const {
+    db, one, all, run, transaction, companies, vault, env, demo, now,
+    readConsultation, writeConsultation,
+  } = ctx;
+  const driver = ctx.driver ?? Firebird;
+  const timeoutMs = ctx.timeoutMs ?? 10000;
+  const locks = new Map();
+  const tasks = new Set();
+  let closed = false;
+
+  const simulated = (company) => demo && company?.fonte?.tipo === 'demo';
+  function configured(company) {
+    return Boolean(company && (simulated(company) || (company.fonte?.tipo === 'firebird' && company.fonte.armazenamento)));
+  }
+
+  function serial(cid, work) {
+    const previous = locks.get(cid) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(work);
+    locks.set(cid, next);
+    const tracked = next.catch(() => {});
+    tasks.add(tracked);
+    tracked.finally(() => {
+      tasks.delete(tracked);
+      if (locks.get(cid) === next) locks.delete(cid);
+    });
+    return next;
+  }
+
+  function checkPrivileges(rows, owners, writer, reader) {
+    for (const row of rows) {
+      const user = str(row.USUARIO);
+      const table = str(row.TABELA);
+      const p = str(row.PERMISSAO);
+      if (p === 'M') throw new Error('Usuário Firebird possui papel administrativo ou adicional.');
+      if (p === 'S') continue;
+      if (!writer) throw new Error('O usuário de leitura possui permissões além de SELECT.');
+      const allowed =
+        (['PORTAL_RESULTADOS', 'PORTAL_VERSOES'].includes(table) && ['I', 'D'].includes(p)) ||
+        (table === 'PORTAL_CONSUMO_MENSAL' && ['I', 'U'].includes(p));
+      if (!allowed) throw new Error('O usuário de gravação possui permissões fora das novas tabelas.');
+    }
+    if (owners.length) throw new Error('Os usuários do portal não podem ser proprietários de tabelas Firebird.');
+  }
+
+  async function connect(company, writer, work) {
+    if (!configured(company)) throw new Error('Armazenamento Acesys não configurado.');
+    const c = company.fonte.conexao;
+    const s = company.fonte.armazenamento;
+    const readerUser = env[c.usuario_env];
+    const writerUser = env[s.usuario_env];
+    if (!readerUser || !writerUser || !env[c.senha_env] || !env[s.senha_env]) {
+      throw new Error('Credenciais Firebird ausentes.');
+    }
+    const ro = readerUser.trim().toUpperCase();
+    const rw = writerUser.trim().toUpperCase();
+    if ([ro, rw].includes('SYSDBA') || ro === rw) throw new Error('Separe os usuários de leitura e gravação do Firebird.');
+    const user = writer ? writerUser : readerUser;
+    let dbc;
+    let tx;
+    let ended = false;
+    let timer;
+
+    const operation = (async () => {
+      const connected = await driver.attachAsync({
+        host: c.host, port: c.port ?? 3050, database: c.database,
+        user, password: env[writer ? s.senha_env : c.senha_env],
+        encoding: c.encoding ?? 'UTF8', lowercase_keys: false, blobAsText: true,
+        blobChunkSize: 65535, blobReadChunkSize: 65535,
+        connectTimeout: timeoutMs, socketTimeout: timeoutMs,
+      });
+      if (ended) {
+        try { await connected.detachAsync(true); } catch {}
+        throw new Error('Tempo esgotado.');
+      }
+      dbc = connected;
+      const t = await dbc.transactionAsync({ readOnly: !writer, wait: false });
+      if (ended) {
+        try { await t.rollbackAsync(); } catch {}
+        throw new Error('Tempo esgotado.');
+      }
+      tx = t;
+      const allowedWrites = new Set([
+        SQL.insertResult, SQL.insertMonth, SQL.updateMonth, SQL.deleteExpired,
+        SQL.insertVersion, SQL.deleteExpiredVersions,
+      ]);
+      const query = async (sql, params = []) => {
+        if (ended) throw new Error('Tempo esgotado.');
+        if (!/^SELECT\s/i.test(sql) && !(writer && allowedWrites.has(sql))) {
+          throw new Error('Comando Firebird não permitido.');
+        }
+        const rows = await tx.queryAsync(sql, params);
+        return Array.isArray(rows) ? rows.map(upper) : [];
+      };
+      const identity = company.fonte.mapeamento.identidade;
+      const ids = await query(`SELECT FIRST 2 ${ident(identity.coluna)} AS PORTAL_ID FROM ${ident(identity.tabela)}`);
+      if (ids.length !== 1 || str(ids[0].PORTAL_ID) !== String(identity.valor)) {
+        throw new Error('Identidade da instalação Firebird divergente.');
+      }
+      const current = writer ? rw : ro;
+      const privileges = await query(SQL.privileges, [current]);
+      const owners = await query(SQL.owners, [current]);
+      checkPrivileges(privileges, owners, writer);
+      const result = await work(query);
+      if (ended) throw new Error('Tempo esgotado.');
+      if (writer) await tx.commitAsync();
+      else await tx.rollbackAsync();
+      tx = null;
+      return result;
+    })();
+
+    try {
+      return await Promise.race([
+        operation,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Tempo esgotado.')), timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      ended = true;
+      const cleanup = (async () => {
+        if (tx) { try { await tx.rollbackAsync(); } catch {} }
+        if (dbc) { try { await dbc.detachAsync(true); } catch {} }
+      })();
+      await Promise.race([cleanup, new Promise((r) => setTimeout(r, 500).unref())]);
+    }
+  }
+
+  async function check(company) {
+    try {
+      if (!configured(company)) throw new Error('Armazenamento não configurado.');
+      if (simulated(company)) return;
+      if (!vault.enabled) throw new Error('Criptografia obrigatória para armazenar resultados no Acesys.');
+      await connect(company, true, async (q) => {
+        await q('SELECT FIRST 1 ID FROM PORTAL_RESULTADOS');
+        await q('SELECT FIRST 1 ID FROM PORTAL_VERSOES');
+        await q('SELECT FIRST 1 MES FROM PORTAL_CONSUMO_MENSAL');
+      });
+      await connect(company, false, async (q) => {
+        await q('SELECT FIRST 1 ID FROM PORTAL_RESULTADOS');
+        await q('SELECT FIRST 1 MES FROM PORTAL_CONSUMO_MENSAL');
+      });
+    } catch {
+      fail(503, 'ARMAZENAMENTO_INDISPONIVEL',
+        'O armazenamento de consultas no Acesys está indisponível ou não foi configurado. Nenhuma consulta foi realizada e nenhum valor foi cobrado.');
+    }
+  }
+
+  const resultId = (cid, consultationId, product) => sha256(JSON.stringify([cid, consultationId, product]));
+  const context = (cid, id) => `acesys:${cid}:${id}`;
+
+  function enqueue(cid, tipo, referencia, dados = null) {
+    const id = `${tipo}:${cid}:${referencia}`;
+    run(`INSERT INTO fila_acesys(id,empresa_id,tipo,referencia,dados,status,revisao,tentativas,proxima,criado)
+      VALUES(?,?,?,?,?,'pendente',1,0,0,?)
+      ON CONFLICT(id) DO UPDATE SET status='pendente',revisao=fila_acesys.revisao+1,
+        dados=excluded.dados,proxima=0`,
+    id, cid, tipo, referencia, dados == null ? null : vault.pack(dados, 'fila_acesys'), now());
+  }
+
+  function markMonth(cid, month) {
+    run(`INSERT INTO meses_acesys(empresa_id,mes,revisao) VALUES(?,?,1)
+      ON CONFLICT(empresa_id,mes) DO UPDATE SET revisao=meses_acesys.revisao+1`, cid, month);
+    enqueue(cid, 'consumo', month);
+  }
+
+  function extract(item) {
+    const out = {};
+    for (const k of [...contentFields, 'fornecedor', 'consultado_em', 'simulado']) {
+      if (item[k] !== undefined) out[k] = structuredClone(item[k]);
+    }
+    return out;
+  }
+
+  function strip(item) {
+    for (const k of contentFields) delete item[k];
+  }
+
+  function versionRow(cid, tipo, quoteId, consultationId, version, created, data) {
+    const id = sha256(JSON.stringify([cid, tipo, consultationId ?? quoteId]));
+    return {
+      ID: id, EMPRESA_ID: cid, TIPO: tipo, ORCAMENTO_ID: quoteId,
+      CONSULTA_ID: consultationId ?? null, VERSAO_CONFIG: version,
+      CRIADO_EM: created,
+      EXPIRA_EM: new Date(Date.parse(created) + 90 * 24 * 3600_000).toISOString(),
+      DADOS: vault.pack(data, context(cid, id)),
+    };
+  }
+  const versionColumns = ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'EXPIRA_EM', 'DADOS'];
+
+  async function insertVersions(q, rows) {
+    for (const r of rows) {
+      if (r.EXPIRA_EM <= now()) continue;
+      const found = await q(SQL.findVersion, [r.ID, r.EMPRESA_ID]);
+      if (!found.length) await q(SQL.insertVersion, versionColumns.map((k) => r[k] ?? null));
+    }
+  }
+  function insertDemoVersions(rows) {
+    for (const r of rows) {
+      if (r.EXPIRA_EM <= now()) continue;
+      run('INSERT OR IGNORE INTO demo_acesys_versoes(id,empresa_id,expira,dados) VALUES(?,?,?,?)',
+        r.ID, r.EMPRESA_ID, r.EXPIRA_EM, vault.pack(r, 'demo_acesys_versoes'));
+    }
+  }
+
+  async function saveQuote(company, quote) {
+    const row = versionRow(company.id, 'orcamento', quote.orcamento_id, null, quote.versao_configuracao, now(), {
+      itens: quote.itens.map((i) => ({
+        produto: i.produto, preco_centavos: i.preco_centavos, origem_prevista: i.origem_prevista,
+        comercial: i.comercial,
+      })),
+      total_maximo_centavos: quote.total_maximo_centavos,
+      expira_em: quote.expira_em,
+    });
+    try {
+      if (simulated(company)) {
+        insertDemoVersions([row]);
+      } else {
+        await connect(company, true, (q) => insertVersions(q, [row]));
+      }
+    } catch {
+      fail(503, 'ARMAZENAMENTO_INDISPONIVEL',
+        'Não foi possível registrar o orçamento no Acesys. Nenhuma consulta foi realizada e nenhum valor foi cobrado.');
+    }
+  }
+
+  // Called inside the same transaction that settles the consultation.
+  function record(c) {
+    const cid = c.empresa_id;
+    const month = localMonth(c.finalizado_em);
+    const results = [];
+    const attempts = all('SELECT fornecedor,produto,status,custo FROM tentativas_fornecedor WHERE empresa_id=? AND consulta_id=?', cid, c.id);
+    let recorded = false;
+
+    for (const [product, item] of Object.entries(c.itens)) {
+      const snap = item.comercial;
+      if (!snap) continue;
+      const delivered = success(item);
+      const fresh = delivered && !item.cache && !item.incluido_no_serasa;
+      const groups = new Map();
+      const group = (provider) => {
+        if (!groups.has(provider)) {
+          groups.set(provider, {
+            fornecedor: provider, quantidade: 0, franquia: 0, cache: 0, falhas: 0,
+            valor: 0, custo: 0,
+          });
+        }
+        return groups.get(provider);
+      };
+      const provider = item.fornecedor_id ?? snap.fornecedor;
+      const main = group(provider);
+      if (fresh) {
+        if (item.franquia_utilizada) main.franquia = 1;
+        else main.quantidade = 1;
+        main.valor = item.cobrado_centavos ?? 0;
+      } else if (delivered) {
+        main.cache = 1;
+      } else {
+        main.falhas = 1;
+      }
+
+      const itemAttempts = attempts.filter((a) => a.produto === product);
+      if (itemAttempts.length) {
+        for (const a of itemAttempts) {
+          const id = ctx.providerId(a.fornecedor);
+          group(id).custo += Number(a.custo) || 0;
+        }
+      } else if (fresh && !ctx.realProviders()) {
+        main.custo = snap.custo_centavos;
+      }
+
+      for (const g of groups.values()) {
+        run(`INSERT OR IGNORE INTO consumo_acesys
+          (id,empresa_id,consulta_id,mes,produto,versao,fornecedor,quantidade,franquia,estornada,cache,falhas,valor,valor_estornado,custo)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `${c.id}:${product}:${g.fornecedor}`, cid, c.id, month, product, snap.versao, g.fornecedor,
+        g.quantidade, g.franquia, 0, g.cache, g.falhas, g.valor, 0, round4(g.custo));
+        recorded = true;
+      }
+
+      if (delivered) {
+        if (!item.armazenamento_id) item.armazenamento_id = resultId(cid, c.id, product);
+        const existing = item.armazenamento_id;
+        const own = existing === resultId(cid, c.id, product);
+        if (own) {
+          const consulted = item.consultado_em && Number.isFinite(Date.parse(item.consultado_em))
+            ? new Date(item.consultado_em).toISOString() : c.finalizado_em;
+          // Retention starts when the original result was obtained.
+          const expires = new Date(Date.parse(c.finalizado_em) + 90 * 24 * 3600_000).toISOString();
+          results.push({
+            ID: existing, EMPRESA_ID: cid, CONSULTA_ID: c.id, TIPO: product,
+            CADASTRO_FONTE: c.registro_acesys?.fonte ?? null,
+            CADASTRO_NUMERO: c.registro_acesys?.numero ?? null,
+            CADASTRO_FILIAL: c.registro_acesys?.filial ?? null,
+            FORNECEDOR: provider, STATUS: item.status, VERSAO_CONFIG: snap.versao,
+            CONSULTADO_EM: consulted, EXPIRA_EM: expires,
+            RESULTADO: vault.pack(extract(item), context(cid, existing)),
+          });
+        }
+      }
+    }
+    delete c.registro_acesys;
+    const versions = [versionRow(cid, 'consulta', c.orcamento_id, c.id, c.versao_configuracao, c.finalizado_em, {
+      status: c.status,
+      cobranca: c.cobranca,
+      itens: Object.values(c.itens).map((i) => ({
+        produto: i.produto, status: i.status, preco_centavos: i.preco_centavos,
+        cobrado_centavos: i.cobrado_centavos ?? 0,
+        cache: Boolean(i.cache), comercial: i.comercial ?? null,
+        fornecedor: i.fornecedor_id ?? i.comercial?.fornecedor ?? null,
+        armazenamento_id: i.armazenamento_id ?? null,
+      })),
+    })];
+    enqueue(cid, 'resultado', c.id, { resultados: results, versoes: versions });
+    if (recorded) markMonth(cid, month);
+    c.armazenamento = { status: 'pendente' };
+  }
+
+  function refund(c) {
+    const cid = c.empresa_id;
+    const rows = all('SELECT * FROM consumo_acesys WHERE empresa_id=? AND consulta_id=? AND id NOT LIKE ?', cid, c.id, 'estorno:%');
+    if (!rows.length) return;
+    const month = localMonth(c.estorno?.criado_em ?? now());
+    let changed = false;
+    for (const r of rows) {
+      if (!Number(r.quantidade) && !Number(r.valor)) continue;
+      const inserted = run(`INSERT OR IGNORE INTO consumo_acesys
+        (id,empresa_id,consulta_id,mes,produto,versao,fornecedor,quantidade,franquia,estornada,cache,falhas,valor,valor_estornado,custo)
+        VALUES(?,?,?,?,?,?,?,0,0,?,0,0,0,?,0)`,
+      `estorno:${r.id}`, cid, c.id, month, r.produto, r.versao, r.fornecedor, r.quantidade, r.valor);
+      if (Number(inserted.changes) > 0) changed = true;
+    }
+    if (changed) markMonth(cid, month);
+  }
+
+  function localMonthRows(cid, month) {
+    return all(`SELECT produto,versao,fornecedor,
+        SUM(quantidade) AS quantidade,SUM(franquia) AS franquia,SUM(estornada) AS estornada,
+        SUM(cache) AS cache,SUM(falhas) AS falhas,SUM(valor) AS valor,
+        SUM(valor_estornado) AS valor_estornado,SUM(custo) AS custo
+      FROM consumo_acesys WHERE empresa_id=? AND mes=?
+      GROUP BY produto,versao,fornecedor ORDER BY produto,versao,fornecedor`, cid, month);
+  }
+
+  function snapshot(cid, month) {
+    const revision = Number(one('SELECT revisao FROM meses_acesys WHERE empresa_id=? AND mes=?', cid, month)?.revisao ?? 0);
+    return localMonthRows(cid, month).map((r) => ({
+      EMPRESA_ID: cid, MES: month, TIPO: r.produto, VERSAO_CONFIG: Number(r.versao), FORNECEDOR: r.fornecedor,
+      QUANTIDADE: Number(r.quantidade), FRANQUIA: Number(r.franquia), QTD_ESTORNADA: Number(r.estornada),
+      QTD_CACHE: Number(r.cache), QTD_FALHAS: Number(r.falhas),
+      VALOR_CLIENTE: Number(r.valor), VALOR_ESTORNADO: Number(r.valor_estornado),
+      CUSTO_FORNECEDOR: round4(r.custo), REVISAO: revision, ATUALIZADO_EM: now(),
+    }));
+  }
+
+  async function write(company, job) {
+    const cid = company.id;
+    const payload = job.tipo === 'resultado' && job.dados ? vault.unpack(job.dados, 'fila_acesys') : [];
+    const results = Array.isArray(payload) ? payload : payload.resultados;
+    const versions = Array.isArray(payload) ? [] : payload.versoes;
+    const months = job.tipo === 'consumo' ? snapshot(cid, job.referencia) : [];
+    const cutoff = now();
+
+    if (simulated(company)) {
+      if (demoFailures.has(cid) && job.tipo !== 'exclusao') throw new Error('Falha simulada de gravação.');
+      transaction(() => {
+        for (const r of results) {
+          if (r.EXPIRA_EM <= cutoff) continue;
+          run('INSERT OR IGNORE INTO demo_acesys_resultados(id,empresa_id,expira,dados) VALUES(?,?,?,?)',
+            r.ID, cid, r.EXPIRA_EM, vault.pack(r, 'demo_acesys_resultados'));
+        }
+        for (const m of months) {
+          const key = JSON.stringify(MONTH_KEY.slice(2).map((k) => m[k]));
+          run(`INSERT INTO demo_acesys_consumo(empresa_id,mes,chave,dados) VALUES(?,?,?,?)
+            ON CONFLICT(empresa_id,mes,chave) DO UPDATE SET dados=excluded.dados`,
+          cid, m.MES, key, JSON.stringify(m));
+        }
+        insertDemoVersions(versions);
+        if (job.tipo === 'exclusao') {
+          run('DELETE FROM demo_acesys_resultados WHERE empresa_id=? AND expira<=?', cid, cutoff);
+          run('DELETE FROM demo_acesys_versoes WHERE empresa_id=? AND expira<=?', cid, cutoff);
+        }
+      });
+      return;
+    }
+
+    await connect(company, true, async (q) => {
+      for (const r of results) {
+        if (r.EXPIRA_EM <= cutoff) continue;
+        const found = await q(SQL.findResult, [r.ID, cid]);
+        if (!found.length) await q(SQL.insertResult, RESULT_COLUMNS.map((k) => r[k] ?? null));
+      }
+      for (const m of months) {
+        const key = MONTH_KEY.map((k) => m[k]);
+        const found = await q(SQL.findMonth, key);
+        if (!found.length) {
+          await q(SQL.insertMonth, [...key, ...MONTH_VALUES.map((k) => m[k])]);
+        } else {
+          const remote = Number(found[0].REVISAO);
+          if (remote > m.REVISAO) throw new Error('Consumo no Acesys mais recente que o registro do portal.');
+          if (remote < m.REVISAO) await q(SQL.updateMonth, [...MONTH_VALUES.map((k) => m[k]), ...key, m.REVISAO]);
+        }
+      }
+      await insertVersions(q, versions);
+      if (job.tipo === 'exclusao') {
+        await q(SQL.deleteExpired, [cid, cutoff]);
+        await q(SQL.deleteExpiredVersions, [cid, cutoff]);
+      }
+    });
+  }
+
+  const demoFailures = new Set();
+
+  function removeLocalCopies(cid, consultationId) {
+    const c = readConsultation(cid, consultationId);
+    if (!c) return;
+    if (c.dados_excluidos) return;
+    for (const item of Object.values(c.itens)) {
+      if (item.armazenamento_id && isStored(cid, item.armazenamento_id)) strip(item);
+      if (item.anterior?.armazenamento_id && isStored(cid, item.anterior.armazenamento_id)) {
+        item.anterior = {
+          armazenamento_id: item.anterior.armazenamento_id,
+          consultado_em: item.anterior.consultado_em,
+          desatualizado: true,
+        };
+      }
+    }
+    const monthJob = one('SELECT status FROM fila_acesys WHERE id=?', `consumo:${cid}:${localMonth(c.finalizado_em ?? c.criado_em)}`);
+    const own = one('SELECT status FROM fila_acesys WHERE id=?', `resultado:${cid}:${c.id}`);
+    const done = (!monthJob || monthJob.status === 'concluido') && (!own || own.status === 'concluido');
+    c.armazenamento = done ? { status: 'gravado', gravado_em: c.armazenamento?.gravado_em ?? now() } : { status: 'pendente' };
+    writeConsultation(c);
+
+    for (const row of all('SELECT chave,dados FROM cache WHERE empresa_id=?', cid)) {
+      const cached = vault.unpack(row.dados, 'cache');
+      if (cached.armazenamento_id && cached.dados !== undefined && isStored(cid, cached.armazenamento_id)) {
+        run('UPDATE cache SET dados=? WHERE empresa_id=? AND chave=?',
+          vault.pack(cacheReference(cached), 'cache'), cid, row.chave);
+      }
+    }
+  }
+
+  function cacheReference(cached) {
+    return {
+      armazenamento_id: cached.armazenamento_id,
+      status: cached.status,
+      consultado_em: cached.consultado_em,
+      fornecedor: cached.fornecedor,
+      fornecedor_id: cached.fornecedor_id,
+      simulado: Boolean(cached.simulado),
+      ...(cached.incluido_no_serasa ? { incluido_no_serasa: true } : {}),
+      referencia_externa: true,
+    };
+  }
+
+  function isStored(cid, id) {
+    const row = one(`SELECT f.status,f.dados FROM fila_acesys f
+      JOIN resultados_acesys r ON r.fila_id=f.id
+      WHERE r.id=? AND r.empresa_id=?`, id, cid);
+    return row?.status === 'concluido';
+  }
+
+  async function processJob(job) {
+    const company = companies.get(job.empresa_id);
+    if (!company) return;
+    try {
+      await write(company, job);
+      transaction(() => {
+        const current = one('SELECT revisao FROM fila_acesys WHERE id=?', job.id);
+        if (!current) return;
+        if (Number(current.revisao) === Number(job.revisao)) {
+          run("UPDATE fila_acesys SET status='concluido',dados=NULL,erro=NULL,tentativas=tentativas+1 WHERE id=?", job.id);
+        }
+        if (job.tipo === 'resultado') removeLocalCopies(job.empresa_id, job.referencia);
+        if (['resultado', 'consumo'].includes(job.tipo)) finishPendingConsultations(job.empresa_id);
+      });
+    } catch (err) {
+      if (closed && /closed|not open/i.test(String(err?.message))) return;
+      const attempts = Number(job.tentativas) + 1;
+      const delay = Math.min(3600_000, 5000 * (2 ** Math.min(attempts - 1, 10)));
+      transaction(() => {
+        run("UPDATE fila_acesys SET status='pendente',tentativas=?,proxima=?,erro=? WHERE id=?",
+          attempts, Date.parse(now()) + delay, 'FALHA_GRAVACAO_ACESYS', job.id);
+        if (job.tipo === 'resultado') {
+          const c = readConsultation(job.empresa_id, job.referencia);
+          if (c && !c.dados_excluidos) {
+            c.armazenamento = { status: 'falhou', tentativas: attempts };
+            writeConsultation(c);
+          }
+        }
+      });
+    }
+  }
+
+  function finishPendingConsultations(cid) {
+    const rows = all(`SELECT c.id,c.dados FROM consultas c
+      JOIN consultas_armazenamento a ON a.consulta_id=c.id
+      WHERE c.empresa_id=?`, cid);
+    for (const row of rows) {
+      const c = vault.unpack(row.dados, 'consultas');
+      if (c.dados_excluidos) {
+        run('DELETE FROM consultas_armazenamento WHERE consulta_id=?', c.id);
+        continue;
+      }
+      const resultJob = one('SELECT status FROM fila_acesys WHERE id=?', `resultado:${cid}:${c.id}`);
+      if (resultJob && resultJob.status !== 'concluido') continue;
+      const month = localMonth(c.finalizado_em ?? c.criado_em);
+      const monthJob = one('SELECT status FROM fila_acesys WHERE id=?', `consumo:${cid}:${month}`);
+      if (monthJob && monthJob.status !== 'concluido') continue;
+
+      // A cached result can depend on another consultation's pending write.
+      const refs = Object.values(c.itens).flatMap((i) => [i.armazenamento_id, i.anterior?.armazenamento_id]).filter(Boolean);
+      if (refs.some((id) => {
+        const r = one('SELECT f.status FROM resultados_acesys r JOIN fila_acesys f ON f.id=r.fila_id WHERE r.id=? AND r.empresa_id=?', id, cid);
+        return r && r.status !== 'concluido';
+      })) continue;
+
+      removeLocalCopies(cid, c.id);
+      run('DELETE FROM consultas_armazenamento WHERE consulta_id=?', c.id);
+    }
+  }
+
+  async function flush(cid = null, { force = false } = {}) {
+    if (closed) return;
+    const ids = cid ? [cid] : [...companies.keys()];
+    await Promise.all(ids.map((id) => serial(id, async () => {
+      if (closed) return;
+      let more = true;
+      while (more && !closed) {
+        const jobs = all(`SELECT * FROM fila_acesys WHERE empresa_id=? AND status='pendente'
+          ${force ? '' : 'AND proxima<=?'}
+          ORDER BY CASE tipo WHEN 'resultado' THEN 0 WHEN 'consumo' THEN 1 ELSE 2 END, criado, id LIMIT 100`,
+        id, ...(force ? [] : [Date.parse(now())]));
+        more = jobs.length === 100;
+        for (const job of jobs) {
+          if (closed) break;
+          const current = one('SELECT * FROM fila_acesys WHERE id=?', job.id);
+          if (!current || current.status !== 'pendente') continue;
+          await processJob(current);
+          const after = one('SELECT status FROM fila_acesys WHERE id=?', job.id);
+          // Avoid waiting for every queued item when the installation is offline.
+          if (after?.status === 'pendente') { more = false; break; }
+        }
+      }
+      transaction(() => finishPendingConsultations(id));
+    })));
+  }
+
+  function track(c) {
+    run('INSERT OR IGNORE INTO consultas_armazenamento(consulta_id,empresa_id) VALUES(?,?)', c.id, c.empresa_id);
+    for (const [product, item] of Object.entries(c.itens)) {
+      if (item.armazenamento_id === resultId(c.empresa_id, c.id, product)) {
+        run('INSERT OR IGNORE INTO resultados_acesys(id,empresa_id,fila_id) VALUES(?,?,?)',
+          item.armazenamento_id, c.empresa_id, `resultado:${c.empresa_id}:${c.id}`);
+      }
+    }
+  }
+
+  async function readResults(company, ids) {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const out = new Map();
+    if (!unique.length) return out;
+    const cid = company.id;
+    const missing = [];
+
+    // Pending writes remain available from the durable local queue.
+    for (const id of unique) {
+      const row = one(`SELECT f.dados,f.status FROM resultados_acesys r
+        JOIN fila_acesys f ON f.id=r.fila_id WHERE r.id=? AND r.empresa_id=?`, id, cid);
+      if (row?.status === 'pendente' && row.dados) {
+        const payload = vault.unpack(row.dados, 'fila_acesys');
+        const found = (Array.isArray(payload) ? payload : payload.resultados).find((r) => r.ID === id);
+        if (found) {
+          if (found.EXPIRA_EM > now()) out.set(id, vault.unpack(found.RESULTADO, context(cid, id)));
+          continue;
+        }
+      }
+      missing.push(id);
+    }
+    if (!missing.length) return out;
+
+    const decode = async (rows) => {
+      for (const row of rows) {
+        const id = str(row.ID);
+        if (str(row.EXPIRA_EM) <= now()) continue;
+        const value = await blobText(row.RESULTADO);
+        out.set(id, vault.unpack(value, context(cid, id)));
+      }
+    };
+    if (simulated(company)) {
+      for (const id of missing) {
+        const row = one('SELECT dados FROM demo_acesys_resultados WHERE id=? AND empresa_id=?', id, cid);
+        if (row) await decode([vault.unpack(row.dados, 'demo_acesys_resultados')]);
+      }
+      return out;
+    }
+    try {
+      await connect(company, false, async (q) => {
+        const rows = await q(
+          `SELECT ID, RESULTADO, EXPIRA_EM FROM PORTAL_RESULTADOS WHERE EMPRESA_ID = ? AND ID IN (${missing.map(() => '?').join(', ')})`,
+          [cid, ...missing],
+        );
+        await decode(rows);
+      });
+    } catch {
+      fail(503, 'ARMAZENAMENTO_INDISPONIVEL', 'Não foi possível ler os resultados armazenados no Acesys. Tente novamente.');
+    }
+    return out;
+  }
+
+  async function readMonth(company, month) {
+    if (simulated(company)) {
+      return all('SELECT dados FROM demo_acesys_consumo WHERE empresa_id=? AND mes=?', company.id, month)
+        .map((r) => monthRow(JSON.parse(r.dados)));
+    }
+    return connect(company, false, async (q) => (await q(SQL.readMonth, [company.id, month])).map(monthRow));
+  }
+
+  function pendingForMonth(month) {
+    return Number(one(`SELECT COUNT(*) AS n FROM fila_acesys
+      WHERE status='pendente' AND (
+        (tipo='consumo' AND referencia=?) OR
+        (tipo='resultado' AND referencia IN (SELECT consulta_id FROM consumo_acesys WHERE mes=?))
+      )`, month, month)?.n ?? 0);
+  }
+
+  function retry(cid) {
+    run("UPDATE fila_acesys SET proxima=0 WHERE empresa_id=? AND status='pendente'", cid);
+  }
+
+  function status(cid) {
+    const rows = all("SELECT tipo,tentativas,erro,criado FROM fila_acesys WHERE empresa_id=? AND status='pendente' ORDER BY criado", cid);
+    return {
+      configurado: configured(companies.get(cid)),
+      simulado: simulated(companies.get(cid)),
+      pendentes: rows.length,
+      falhas: rows.filter((r) => r.erro).length,
+      simulando_falha: demoFailures.has(cid),
+    };
+  }
+
+  function retention() {
+    for (const company of companies.values()) {
+      if (configured(company)) enqueue(company.id, 'exclusao', 'retencao');
+    }
+  }
+
+  function discardExpired(c) {
+    const id = `resultado:${c.empresa_id}:${c.id}`;
+    run("UPDATE fila_acesys SET status='concluido',dados=NULL WHERE id=?", id);
+  }
+
+  return {
+    configured, check, saveQuote, record, track, refund, flush, readResults, readMonth,
+    pendingForMonth, retry, status, retention, discardExpired, resultId,
+    localMonthRows, snapshot,
+    setDemoFailure(cid, enabled) {
+      if (!demo) throw new Error('Somente demonstração.');
+      if (enabled) demoFailures.add(cid); else demoFailures.delete(cid);
+    },
+    async idle() {
+      while (tasks.size) await Promise.all([...tasks]);
+    },
+    async close() {
+      await this.idle();
+      closed = true;
+    },
+  };
+}
+
+export function initStorageTracking(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS resultados_acesys (
+      id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id),
+      fila_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS consultas_armazenamento (
+      consulta_id TEXT PRIMARY KEY, empresa_id TEXT NOT NULL REFERENCES empresas(id)
+    );
+  `);
+}

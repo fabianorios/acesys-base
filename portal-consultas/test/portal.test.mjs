@@ -11,7 +11,7 @@ import { sign, formatDocument, documentType, makeCnpj } from '../src/util.mjs';
 const secret = 'segredo-exclusivo-para-testes-automatizados-123';
 
 async function fixture(t, options = {}) {
-  const app = createApp({ demo: true, delayMs: 0, erpSecret: secret, ...options });
+  const app = createApp({ legacyIntegration: true,  demo: true, delayMs: 0, erpSecret: secret, ...options });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   t.after(async () => { await app.close(); });
@@ -314,7 +314,7 @@ test('reinicialização libera reservas interrompidas e separa bancos de demonst
   try {
     // Create a completed consultation through the HTTP fixture is unnecessary here:
     // persist a synthetic interrupted consultation to exercise recovery.
-    app = createApp({ demo: true, dbPath, delayMs: 0 });
+    app = createApp({ legacyIntegration: true,  demo: true, dbPath, delayMs: 0 });
     const user = app.db.prepare("SELECT id FROM usuarios WHERE empresa_id='alfa' LIMIT 1").get();
     const c = {
       id: 'c1', empresa_id: 'alfa', status: 'em_processamento', modalidade: 'pre_pago',
@@ -325,7 +325,7 @@ test('reinicialização libera reservas interrompidas e separa bancos de demonst
     app.db.prepare('INSERT INTO consultas VALUES (?,?,?,?,?,?,?)').run('c1', 'alfa', user.id, 'o1', 'k1', new Date().toISOString(), JSON.stringify(c));
     app.db.prepare("UPDATE empresas SET saldo=saldo-50, reservado=50 WHERE id='alfa'").run();
     await app.close();
-    app = createApp({ demo: true, dbPath });
+    app = createApp({ legacyIntegration: true,  demo: true, dbPath });
     const w = app.db.prepare("SELECT saldo,reservado FROM empresas WHERE id='alfa'").get();
     assert.equal(w.saldo, 20000);
     assert.equal(w.reservado, 0);
@@ -335,7 +335,7 @@ test('reinicialização libera reservas interrompidas e separa bancos de demonst
     assert.equal(vault.unpack(app.db.prepare("SELECT dados FROM consultas WHERE id='c1'").get().dados, 'consultas').status, 'falhou');
     await app.close();
     app = null;
-    assert.throws(() => createApp({ dbPath, companies: [] }), /outro modo/);
+    assert.throws(() => createApp({ legacyIntegration: true,  dbPath, companies: [] }), /outro modo/);
   } finally {
     if (app) await app.close();
     rmSync(dir, { recursive: true, force: true });

@@ -16,7 +16,7 @@ const secret = 'segredo-exclusivo-para-testes-automatizados-123';
 const password = 'SenhaDeTeste123';
 
 async function start(options) {
-  const app = createApp({ delayMs: 0, erpSecret: secret, background: false, ...options });
+  const app = createApp({ legacyIntegration: true,  delayMs: 0, erpSecret: secret, background: false, ...options });
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
   function client() {
@@ -141,7 +141,7 @@ test('produção exige MFA, impede repetição e aceita código de recuperação
     get: (_c, id, user) => acesys.get(demo.find((c) => c.id === _c.id), id, user),
   };
   const env = { PORTAL_ENV: 'production', PORTAL_ENCRYPTION_KEY: randomBytes(32).toString('hex') };
-  assert.throws(() => createApp({ demo: false, companies, env: { PORTAL_ENV: 'production' } }), /PORTAL_ENCRYPTION_KEY/);
+  assert.throws(() => createApp({ legacyIntegration: true,  demo: false, companies, env: { PORTAL_ENV: 'production' } }), /PORTAL_ENCRYPTION_KEY/);
   const f = await start({ demo: false, companies, acesys: mock, env, clock: () => time });
   t.after(() => f.app.close());
   for (const [email, perfil] of [['admin', 'administrador'], ['credito', 'completo'], ['cadastro', 'cadastral']]) {
@@ -238,7 +238,7 @@ test('migração de dados antigos, rotação de chave, retenção, backup e rest
     for (const row of rows) assert.match(row.dados, /^enc:v1:/);
   }
   await f.app.close();
-  assert.throws(() => createApp({ demo: true, dbPath, env: { PORTAL_ENCRYPTION_KEY: newKey } }));
+  assert.throws(() => createApp({ legacyIntegration: true,  demo: true, dbPath, env: { PORTAL_ENCRYPTION_KEY: newKey } }));
 
   const env = { PORTAL_ENCRYPTION_KEY: newKey, PORTAL_ENCRYPTION_KEYS_PREVIOUS: oldKey };
   f = await start({ demo: true, dbPath, clock: () => time, env });

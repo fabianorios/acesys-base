@@ -1,39 +1,234 @@
 {
   "evento_id": "evt_erp_001",
-  "tipo": "cliente.configuracao_alterada",
-  "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
-  "versao": 2,
-  "vigente_desde": "2026-12-26T18:00:00-03:00",
+  "tipo": "global.configuracao_alterada",
+  "contrato": 2,
+  "versao": 1,
+  "vigente_desde": "2026-01-01T00:00:00.000Z",
   "ativo": true,
+  "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
+  "pagador": {
+    "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
+    "nome": "Acesys",
+    "documento": null,
+    "email": null,
+    "regime": null
+  },
+  "permitir_nao_cadastrados": false,
+  "limite_mensal_centavos": 100000,
+  "limite_diario_centavos": null,
+  "alerta_saldo_centavos": 2000,
   "produtos": [
     {
       "produto": "receita_cnpj_base",
-      "preco_centavos": 0
+      "nome": "CNPJ — base periódica",
+      "ativo": true,
+      "fornecedor": "minhareceita",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 0,
+      "preco_centavos": 0,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 0,
+      "valor_ahr_centavos": 0,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "cadastral",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     },
     {
       "produto": "receita_cnpj",
-      "preco_centavos": 50
+      "nome": "CNPJ — situação atual",
+      "ativo": true,
+      "fornecedor": "bigdatacorp",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 4,
+      "preco_centavos": 50,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 7.5,
+      "valor_ahr_centavos": 42.5,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "cadastral",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     },
     {
       "produto": "receita_cpf",
-      "preco_centavos": 50
+      "nome": "CPF — situação cadastral",
+      "ativo": true,
+      "fornecedor": "bigdatacorp",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 6,
+      "preco_centavos": 50,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 7.5,
+      "valor_ahr_centavos": 42.5,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "cadastral",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     },
     {
       "produto": "sintegra",
-      "preco_centavos": 50
+      "nome": "Sintegra",
+      "ativo": true,
+      "fornecedor": "bigdatacorp",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 10,
+      "preco_centavos": 50,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 7.5,
+      "valor_ahr_centavos": 42.5,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "cadastral",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     },
     {
       "produto": "serasa",
-      "preco_centavos": 1200
+      "nome": "Serasa",
+      "ativo": true,
+      "fornecedor": "getbyte",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 790,
+      "preco_centavos": 1382,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 207.29999999999998,
+      "valor_ahr_centavos": 1174.7,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "credito",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     },
     {
       "produto": "protestos",
-      "preco_centavos": 450
+      "nome": "Protestos",
+      "ativo": true,
+      "fornecedor": "directdata",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 350,
+      "preco_centavos": 450,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 67.5,
+      "valor_ahr_centavos": 382.5,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "credito",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
+    },
+    {
+      "produto": "spc",
+      "nome": "SPC Brasil",
+      "ativo": true,
+      "fornecedor": "apibrasil",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 1380,
+      "preco_centavos": 1500,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 225,
+      "valor_ahr_centavos": 1275,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "credito",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
+    },
+    {
+      "produto": "boa_vista",
+      "nome": "Boa Vista",
+      "ativo": false,
+      "fornecedor": null,
+      "fornecedor_alternativo": null,
+      "custo_centavos": null,
+      "preco_centavos": null,
+      "participacao_acesys_percentual": 15,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": null
+    },
+    {
+      "produto": "quod",
+      "nome": "Quod",
+      "ativo": true,
+      "fornecedor": "getbyte",
+      "fornecedor_alternativo": null,
+      "custo_centavos": 290,
+      "preco_centavos": 400,
+      "participacao_acesys_percentual": 15,
+      "valor_acesys_centavos": 60,
+      "valor_ahr_centavos": 340,
+      "franquia_mensal": 0,
+      "limite_mensal_centavos": null,
+      "fiscal": {
+        "classificacao": "credito",
+        "codigo_tributacao_nacional": "170101",
+        "codigo_nbs": null,
+        "cbs_percentual": 10.4,
+        "ibs_percentual": 0.1,
+        "credito_acesys_estimado_centavos": null,
+        "credito_cliente_final_estimado_centavos": null,
+        "credito_estimado": true
+      }
     }
   ],
-  "limite_mensal_centavos": 100000,
   "faturamento": {
-    "modalidade": "pre_pago",
-    "meio": "pix"
+    "modalidade": "pos_pago",
+    "periodicidade": "mensal",
+    "meio": "pix",
+    "dia_vencimento": 10,
+    "mensalidade_centavos": 0
   }
 }

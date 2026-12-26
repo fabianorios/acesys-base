@@ -41,6 +41,15 @@ export function productionCheck(env, companies = [], { demo = false } = {}) {
     if (connection && env[connection.usuario_env]?.trim().toUpperCase() === 'SYSDBA') {
       errors.push(`A empresa ${c.id} usa SYSDBA no Firebird.`);
     }
+    const storage = c.fonte?.armazenamento;
+    if (!storage) {
+      warnings.push(`A empresa ${c.id} não possui fonte.armazenamento: novas consultas ficarão desativadas.`);
+    } else {
+      const writer = env[storage.usuario_env]?.trim().toUpperCase();
+      const reader = env[connection?.usuario_env]?.trim().toUpperCase();
+      if (writer === 'SYSDBA') errors.push(`A empresa ${c.id} usa SYSDBA para gravar no Firebird.`);
+      if (writer && reader && writer === reader) errors.push(`A empresa ${c.id} deve separar os usuários de leitura e gravação do Firebird.`);
+    }
   }
   if (env.PORTAL_PROVIDER_TIMEOUT_MS !== undefined) {
     const n = Number(env.PORTAL_PROVIDER_TIMEOUT_MS);

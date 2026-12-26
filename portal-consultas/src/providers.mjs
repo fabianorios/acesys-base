@@ -12,13 +12,18 @@ export const PRODUCTS = {
   quod: { nome: 'Quod', descricao: 'Informações de crédito da Quod', credito: true, preco: 400, fornecedor: 'getByte' },
 };
 
+export const PROVIDER_NAMES = {
+  minhareceita: 'Minha Receita', opencnpj: 'OpenCNPJ', bigdatacorp: 'BigDataCorp',
+  getbyte: 'getByte', directdata: 'Direct Data', apibrasil: 'APIBrasil',
+};
+
 export function allowedProduct(product, user) {
   return ['completo', 'administrador'].includes(user.perfil) || !PRODUCTS[product]?.credito;
 }
 
 export function createSimulatedProviders({ delayMs = 350 } = {}) {
-  return {
-    async consultar(product, record) {
+  const simulated = {
+    async consultar(product, record, context = {}) {
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       if (record.falha_simulada === product) throw new Error('Falha simulada do fornecedor.');
       const p = PRODUCTS[product];
@@ -90,6 +95,17 @@ export function createSimulatedProviders({ delayMs = 350 } = {}) {
       }
     },
   };
+  return {
+    async consultar(product, record, context = {}) {
+      const result = await simulated.consultar(product, record, context);
+      const id = context.comercial?.fornecedor;
+      if (id) {
+        result.fornecedor_id = id;
+        result.fornecedor = Object.hasOwn(PROVIDER_NAMES, id) ? PROVIDER_NAMES[id] : id;
+      }
+      return result;
+    },
+  };
 }
 
 export function includedProtests(serasa) {
@@ -101,6 +117,7 @@ export function includedProtests(serasa) {
     status: p.quantidade ? 'sucesso' : 'nada_consta',
     simulado: serasa.simulado !== false,
     fornecedor: serasa.fornecedor,
+    ...(serasa.fornecedor_id ? { fornecedor_id: serasa.fornecedor_id } : {}),
     fonte: serasa.fonte,
     consultado_em: serasa.consultado_em,
     atualizado_na_fonte_em: serasa.atualizado_na_fonte_em ?? null,
