@@ -1,0 +1,74 @@
+{
+  "empresas": [
+    {
+      "id": "empresa-exemplo",
+      "nome": "Empresa Exemplo",
+      "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
+      "fonte": {
+        "tipo": "firebird",
+        "conexao": {
+          "host": "127.0.0.1",
+          "port": 14001,
+          "database": "/caminho/para/acesys.fdb",
+          "usuario_env": "PORTAL_FB_EXEMPLO_USER",
+          "senha_env": "PORTAL_FB_EXEMPLO_PASSWORD",
+          "encoding": "WIN1252"
+        },
+        "mapeamento": {
+          "versao": 1,
+          "identidade": {
+            "tabela": "PORTAL_INSTALACAO",
+            "coluna": "EMPRESA_ID",
+            "valor": "empresa-exemplo"
+          },
+          "fontes": [
+            {
+              "id": "clientes",
+              "cadastro": "cliente",
+              "tabela": "VW_PORTAL_CLIENTES",
+              "campos": {
+                "numero": "CODIGO",
+                "documento": "DOCUMENTO",
+                "nome": "NOME",
+                "filial": "FILIAL",
+                "uf": "UF",
+                "inscricao_estadual": "INSCRICAO_ESTADUAL",
+                "data_nascimento": "DATA_NASCIMENTO",
+                "referencias_comerciais": "REF_COMERCIAL",
+                "referencias_bancarias": "REF_BANCARIA",
+                "ultima_consulta_serasa": "DATA_SERASA",
+                "ultima_consulta_sintegra": "DATA_SINTEGRA"
+              },
+              "numero_tipo": "texto",
+              "formato_documento": "ambos",
+              "filtros": {
+                "EMPRESA": "empresa-exemplo"
+              }
+            },
+            {
+              "id": "fornecedores",
+              "cadastro": "fornecedor",
+              "tabela": "VW_PORTAL_FORNECEDORES",
+              "campos": {
+                "numero": "CODIGO",
+                "documento": "DOCUMENTO",
+                "nome": "NOME",
+                "uf": "UF"
+              },
+              "referencias_comerciais": {
+                "tabela": "VW_PORTAL_REF_FORNECEDORES",
+                "vinculos": {
+                  "COD_FORNECEDOR": "numero"
+                },
+                "campos": {
+                  "Empresa": "NOME",
+                  "Telefone": "TELEFONE"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

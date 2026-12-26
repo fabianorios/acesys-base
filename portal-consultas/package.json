@@ -1,0 +1,17 @@
+{
+  "name": "portal-consultas",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "demo": "node --disable-warning=ExperimentalWarning src/server.mjs --demo",
+    "start": "node --disable-warning=ExperimentalWarning src/server.mjs",
+    "criar-usuario": "node --disable-warning=ExperimentalWarning src/server.mjs criar-usuario",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "node-firebird": "^2.19.1"
+  }
+}
