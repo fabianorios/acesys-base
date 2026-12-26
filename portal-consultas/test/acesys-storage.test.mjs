@@ -153,11 +153,19 @@ test('Firebird real: instalação, permissões restritas, gravação, leitura e 
     assert.equal(rows.length, 2);
     for (const r of rows) {
       const v = Object.fromEntries(Object.entries(r).map(([k, x]) => [k.toUpperCase(), x]));
-      assert.match(String(v.RESULTADO), /^enc:v1:/);
+      assert.equal(JSON.parse(String(v.RESULTADO)).dados.score, 720);
+      assert.equal(String(v.DOCUMENTO).trim(), doc);
+      assert.equal(String(v.NOME).trim(), 'CLIENTE TESTE');
+      assert.equal(v.EXPIRA_EM, undefined);
       assert.equal(Number(v.VERSAO_CONFIG), 1);
     }
-    const versions = await conn.queryAsync('SELECT TIPO FROM PORTAL_VERSOES');
+    const versions = await conn.queryAsync('SELECT TIPO, DADOS FROM PORTAL_VERSOES');
     assert.equal(versions.length, 6);
+    for (const row of versions) {
+      const v = Object.fromEntries(Object.entries(row).map(([k, x]) => [k.toUpperCase(), x]));
+      const data = JSON.parse(String(v.DADOS));
+      if (String(v.TIPO).trim() === 'consulta') assert.equal(data.cadastro.documento, doc);
+    }
     const month = await conn.queryAsync('SELECT QUANTIDADE, QTD_CACHE, CUSTO_FORNECEDOR FROM PORTAL_CONSUMO_MENSAL');
     const m = Object.fromEntries(Object.entries(month[0]).map(([k, x]) => [k.toUpperCase(), x]));
     assert.equal(Number(m.QUANTIDADE), 2);
@@ -168,6 +176,17 @@ test('Firebird real: instalação, permissões restritas, gravação, leitura e 
   await as('PORTAL_RW', 'localwrite123', async (conn) => {
     await assert.rejects(conn.queryAsync("UPDATE CLIENTES SET NOME = 'X'"));
     await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_CONSUMO_MENSAL'));
+    await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_RESULTADOS'));
+    await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_VERSOES'));
+  });
+
+  app.refundConsultation(company.id, first.id, 'Conferência de estorno');
+  await app.storage.flush(null, { force: true });
+  await as('PORTAL_RO', 'localtest123', async (conn) => {
+    const rows = await conn.queryAsync("SELECT DADOS FROM PORTAL_VERSOES WHERE TIPO = 'estorno'");
+    assert.equal(rows.length, 1);
+    const value = rows[0].DADOS ?? rows[0].dados;
+    assert.equal(JSON.parse(String(value)).motivo, 'Conferência de estorno');
   });
 
   const month = localMonth(new Date(time).toISOString());
@@ -186,8 +205,15 @@ test('Firebird real: instalação, permissões restritas, gravação, leitura e 
   app.retention();
   await app.storage.flush(null, { force: true });
   await as('PORTAL_RO', 'localtest123', async (conn) => {
-    assert.equal((await conn.queryAsync('SELECT ID FROM PORTAL_RESULTADOS')).length, 0);
-    assert.equal((await conn.queryAsync('SELECT ID FROM PORTAL_VERSOES')).length, 0);
+    const rows = await conn.queryAsync('SELECT ID, RESULTADO FROM PORTAL_RESULTADOS');
+    assert.equal(rows.length, 2);
+    assert.equal(JSON.parse(String(rows[0].RESULTADO ?? rows[0].resultado)).dados.score, 720);
+    assert.equal((await conn.queryAsync('SELECT ID FROM PORTAL_VERSOES')).length, 7);
     assert.equal((await conn.queryAsync('SELECT MES FROM PORTAL_CONSUMO_MENSAL')).length, 1);
   });
+  assert.equal((await call('/auth/login', { email: 'operador@teste.local', senha: 'SenhaTeste123' })).status, 200);
+  const historical = await call(`/consultas/${first.id}`);
+  assert.equal(historical.status, 200, JSON.stringify(historical.data));
+  assert.equal(historical.data.itens.serasa.dados.score, 720);
+  assert.equal(historical.data.cadastro.nome, 'CLIENTE TESTE');
 });

@@ -14,8 +14,8 @@ const success = (i) => i && ['sucesso', 'nada_consta'].includes(i.status);
 
 export const RESULT_COLUMNS = [
   'ID', 'EMPRESA_ID', 'CONSULTA_ID', 'TIPO', 'CADASTRO_FONTE', 'CADASTRO_NUMERO',
-  'CADASTRO_FILIAL', 'FORNECEDOR', 'STATUS', 'VERSAO_CONFIG', 'CONSULTADO_EM',
-  'EXPIRA_EM', 'RESULTADO',
+  'CADASTRO_FILIAL', 'DOCUMENTO', 'NOME', 'FORNECEDOR', 'STATUS', 'VERSAO_CONFIG', 'CONSULTADO_EM',
+  'RESULTADO',
 ];
 export const MONTH_KEY = ['EMPRESA_ID', 'MES', 'TIPO', 'VERSAO_CONFIG', 'FORNECEDOR'];
 export const MONTH_VALUES = [
@@ -31,10 +31,9 @@ export const SQL = {
   findMonth: `SELECT REVISAO FROM PORTAL_CONSUMO_MENSAL WHERE ${MONTH_KEY.map((c) => `${c} = ?`).join(' AND ')}`,
   updateMonth: `UPDATE PORTAL_CONSUMO_MENSAL SET ${MONTH_VALUES.map((c) => `${c} = ?`).join(', ')} WHERE ${MONTH_KEY.map((c) => `${c} = ?`).join(' AND ')} AND REVISAO < ?`,
   readMonth: `SELECT ${[...MONTH_KEY.slice(2), ...MONTH_VALUES].join(', ')} FROM PORTAL_CONSUMO_MENSAL WHERE EMPRESA_ID = ? AND MES = ? ORDER BY TIPO, VERSAO_CONFIG, FORNECEDOR`,
-  deleteExpired: 'DELETE FROM PORTAL_RESULTADOS WHERE EMPRESA_ID = ? AND EXPIRA_EM <= ?',
-  insertVersion: insert('PORTAL_VERSOES', ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'EXPIRA_EM', 'DADOS']),
+  insertVersion: insert('PORTAL_VERSOES', ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'DADOS']),
   findVersion: 'SELECT ID FROM PORTAL_VERSOES WHERE ID = ? AND EMPRESA_ID = ?',
-  deleteExpiredVersions: 'DELETE FROM PORTAL_VERSOES WHERE EMPRESA_ID = ? AND EXPIRA_EM <= ?',
+  readVersion: 'SELECT ID, DADOS FROM PORTAL_VERSOES WHERE ID = ? AND EMPRESA_ID = ?',
   privileges: `SELECT TRIM(p.RDB$USER) AS USUARIO, TRIM(p.RDB$RELATION_NAME) AS TABELA,
     TRIM(p.RDB$PRIVILEGE) AS PERMISSAO, p.RDB$OBJECT_TYPE AS TIPO
     FROM RDB$USER_PRIVILEGES p
@@ -177,7 +176,7 @@ export function createStorage(ctx) {
       if (p === 'S') continue;
       if (!writer) throw new Error('O usuário de leitura possui permissões além de SELECT.');
       const allowed =
-        (['PORTAL_RESULTADOS', 'PORTAL_VERSOES'].includes(table) && ['I', 'D'].includes(p)) ||
+        (['PORTAL_RESULTADOS', 'PORTAL_VERSOES'].includes(table) && p === 'I') ||
         (table === 'PORTAL_CONSUMO_MENSAL' && ['I', 'U'].includes(p));
       if (!allowed) throw new Error('O usuário de gravação possui permissões fora das novas tabelas.');
     }
@@ -206,7 +205,7 @@ export function createStorage(ctx) {
       const connected = await driver.attachAsync({
         host: c.host, port: c.port ?? 3050, database: c.database,
         user, password: env[writer ? s.senha_env : c.senha_env],
-        encoding: c.encoding ?? 'UTF8', lowercase_keys: false, blobAsText: true,
+        encoding: 'UTF8', lowercase_keys: false, blobAsText: true,
         blobChunkSize: 65535, blobReadChunkSize: 65535,
         connectTimeout: timeoutMs, socketTimeout: timeoutMs,
       });
@@ -222,8 +221,7 @@ export function createStorage(ctx) {
       }
       tx = t;
       const allowedWrites = new Set([
-        SQL.insertResult, SQL.insertMonth, SQL.updateMonth, SQL.deleteExpired,
-        SQL.insertVersion, SQL.deleteExpiredVersions,
+        SQL.insertResult, SQL.insertMonth, SQL.updateMonth, SQL.insertVersion,
       ]);
       const query = async (sql, params = []) => {
         if (ended) throw new Error('Tempo esgotado.');
@@ -288,6 +286,10 @@ export function createStorage(ctx) {
 
   const resultId = (cid, consultationId, product) => sha256(JSON.stringify([cid, consultationId, product]));
   const context = (cid, id) => `acesys:${cid}:${id}`;
+  const decodeStored = (cid, id, value) => JSON.stringify(vault.unpack(value, context(cid, id)));
+
+  // Previous development versions queued automatic deletions. Never execute them.
+  run("DELETE FROM fila_acesys WHERE tipo='exclusao'");
 
   function enqueue(cid, tipo, referencia, dados = null) {
     const id = `${tipo}:${cid}:${referencia}`;
@@ -322,24 +324,21 @@ export function createStorage(ctx) {
       ID: id, EMPRESA_ID: cid, TIPO: tipo, ORCAMENTO_ID: quoteId,
       CONSULTA_ID: consultationId ?? null, VERSAO_CONFIG: version,
       CRIADO_EM: created,
-      EXPIRA_EM: new Date(Date.parse(created) + 90 * 24 * 3600_000).toISOString(),
-      DADOS: vault.pack(data, context(cid, id)),
+      DADOS: JSON.stringify(data),
     };
   }
-  const versionColumns = ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'EXPIRA_EM', 'DADOS'];
+  const versionColumns = ['ID', 'EMPRESA_ID', 'TIPO', 'ORCAMENTO_ID', 'CONSULTA_ID', 'VERSAO_CONFIG', 'CRIADO_EM', 'DADOS'];
 
   async function insertVersions(q, rows) {
     for (const r of rows) {
-      if (r.EXPIRA_EM <= now()) continue;
       const found = await q(SQL.findVersion, [r.ID, r.EMPRESA_ID]);
       if (!found.length) await q(SQL.insertVersion, versionColumns.map((k) => r[k] ?? null));
     }
   }
   function insertDemoVersions(rows) {
     for (const r of rows) {
-      if (r.EXPIRA_EM <= now()) continue;
       run('INSERT OR IGNORE INTO demo_acesys_versoes(id,empresa_id,expira,dados) VALUES(?,?,?,?)',
-        r.ID, r.EMPRESA_ID, r.EXPIRA_EM, vault.pack(r, 'demo_acesys_versoes'));
+        r.ID, r.EMPRESA_ID, '', vault.pack(r, 'demo_acesys_versoes'));
     }
   }
 
@@ -425,28 +424,42 @@ export function createStorage(ctx) {
         if (own) {
           const consulted = item.consultado_em && Number.isFinite(Date.parse(item.consultado_em))
             ? new Date(item.consultado_em).toISOString() : c.finalizado_em;
-          // Retention starts when the original result was obtained.
-          const expires = new Date(Date.parse(c.finalizado_em) + 90 * 24 * 3600_000).toISOString();
           results.push({
             ID: existing, EMPRESA_ID: cid, CONSULTA_ID: c.id, TIPO: product,
             CADASTRO_FONTE: c.registro_acesys?.fonte ?? null,
             CADASTRO_NUMERO: c.registro_acesys?.numero ?? null,
             CADASTRO_FILIAL: c.registro_acesys?.filial ?? null,
+            DOCUMENTO: c.registro_acesys?.documento ?? c.cadastro?.documento ?? null,
+            NOME: c.cadastro?.nome == null ? null : String(c.cadastro.nome).slice(0, 200),
             FORNECEDOR: provider, STATUS: item.status, VERSAO_CONFIG: snap.versao,
-            CONSULTADO_EM: consulted, EXPIRA_EM: expires,
-            RESULTADO: vault.pack(extract(item), context(cid, existing)),
+            CONSULTADO_EM: consulted,
+            RESULTADO: JSON.stringify(extract(item)),
           });
         }
       }
     }
+    const consultedDocument = c.registro_acesys?.documento ?? c.cadastro?.documento ?? null;
     delete c.registro_acesys;
     const versions = [versionRow(cid, 'consulta', c.orcamento_id, c.id, c.versao_configuracao, c.finalizado_em, {
       status: c.status,
+      mes: month,
+      criado_em: c.criado_em,
+      finalidade: c.finalidade ?? null,
+      usuario_id: c.usuario_id ?? null,
+      usuario: c.usuario ?? null,
+      cadastro: {
+        nome: c.cadastro?.nome ?? null,
+        documento: consultedDocument,
+        numero: c.cadastro?.numero ?? null,
+        filial: c.cadastro?.filial ?? null,
+        uf: c.cadastro?.uf ?? null,
+      },
       cobranca: c.cobranca,
       itens: Object.values(c.itens).map((i) => ({
         produto: i.produto, status: i.status, preco_centavos: i.preco_centavos,
         cobrado_centavos: i.cobrado_centavos ?? 0,
-        cache: Boolean(i.cache), comercial: i.comercial ?? null,
+        cache: Boolean(i.cache), incluido_no_serasa: Boolean(i.incluido_no_serasa),
+        franquia_utilizada: Boolean(i.franquia_utilizada), comercial: i.comercial ?? null,
         fornecedor: i.fornecedor_id ?? i.comercial?.fornecedor ?? null,
         armazenamento_id: i.armazenamento_id ?? null,
       })),
@@ -456,7 +469,7 @@ export function createStorage(ctx) {
     c.armazenamento = { status: 'pendente' };
   }
 
-  function refund(c) {
+  function refund(c, motivo = null) {
     const cid = c.empresa_id;
     const rows = all('SELECT * FROM consumo_acesys WHERE empresa_id=? AND consulta_id=? AND id NOT LIKE ?', cid, c.id, 'estorno:%');
     if (!rows.length) return;
@@ -470,7 +483,17 @@ export function createStorage(ctx) {
       `estorno:${r.id}`, cid, c.id, month, r.produto, r.versao, r.fornecedor, r.quantidade, r.valor);
       if (Number(inserted.changes) > 0) changed = true;
     }
-    if (changed) markMonth(cid, month);
+    if (changed) {
+      markMonth(cid, month);
+      if (c.orcamento_id && c.versao_configuracao != null) {
+        enqueue(cid, 'estorno', c.id, {
+          resultados: [],
+          versoes: [versionRow(cid, 'estorno', c.orcamento_id, c.id, c.versao_configuracao, c.estorno?.criado_em ?? now(), {
+            mes: month, motivo: motivo ?? null, estorno: c.estorno ?? null,
+          })],
+        });
+      }
+    }
   }
 
   function localMonthRows(cid, month) {
@@ -495,19 +518,23 @@ export function createStorage(ctx) {
 
   async function write(company, job) {
     const cid = company.id;
-    const payload = job.tipo === 'resultado' && job.dados ? vault.unpack(job.dados, 'fila_acesys') : [];
-    const results = Array.isArray(payload) ? payload : payload.resultados;
-    const versions = Array.isArray(payload) ? [] : payload.versoes;
+    if (job.tipo === 'exclusao') return;
+    const payload = ['resultado', 'estorno'].includes(job.tipo) && job.dados ? vault.unpack(job.dados, 'fila_acesys') : [];
+    // Convert entries queued by the previous encrypted format before writing them.
+    const results = (Array.isArray(payload) ? payload : payload.resultados).map(({ EXPIRA_EM, ...r }) => ({
+      ...r, RESULTADO: decodeStored(cid, r.ID, r.RESULTADO),
+    }));
+    const versions = (Array.isArray(payload) ? [] : payload.versoes).map(({ EXPIRA_EM, ...r }) => ({
+      ...r, DADOS: decodeStored(cid, r.ID, r.DADOS),
+    }));
     const months = job.tipo === 'consumo' ? snapshot(cid, job.referencia) : [];
-    const cutoff = now();
 
     if (simulated(company)) {
-      if (demoFailures.has(cid) && job.tipo !== 'exclusao') throw new Error('Falha simulada de gravação.');
+      if (demoFailures.has(cid)) throw new Error('Falha simulada de gravação.');
       transaction(() => {
         for (const r of results) {
-          if (r.EXPIRA_EM <= cutoff) continue;
           run('INSERT OR IGNORE INTO demo_acesys_resultados(id,empresa_id,expira,dados) VALUES(?,?,?,?)',
-            r.ID, cid, r.EXPIRA_EM, vault.pack(r, 'demo_acesys_resultados'));
+            r.ID, cid, '', vault.pack(r, 'demo_acesys_resultados'));
         }
         for (const m of months) {
           const key = JSON.stringify(MONTH_KEY.slice(2).map((k) => m[k]));
@@ -516,17 +543,12 @@ export function createStorage(ctx) {
           cid, m.MES, key, JSON.stringify(m));
         }
         insertDemoVersions(versions);
-        if (job.tipo === 'exclusao') {
-          run('DELETE FROM demo_acesys_resultados WHERE empresa_id=? AND expira<=?', cid, cutoff);
-          run('DELETE FROM demo_acesys_versoes WHERE empresa_id=? AND expira<=?', cid, cutoff);
-        }
       });
       return;
     }
 
     await connect(company, true, async (q) => {
       for (const r of results) {
-        if (r.EXPIRA_EM <= cutoff) continue;
         const found = await q(SQL.findResult, [r.ID, cid]);
         if (!found.length) await q(SQL.insertResult, RESULT_COLUMNS.map((k) => r[k] ?? null));
       }
@@ -542,10 +564,6 @@ export function createStorage(ctx) {
         }
       }
       await insertVersions(q, versions);
-      if (job.tipo === 'exclusao') {
-        await q(SQL.deleteExpired, [cid, cutoff]);
-        await q(SQL.deleteExpiredVersions, [cid, cutoff]);
-      }
     });
   }
 
@@ -711,7 +729,7 @@ export function createStorage(ctx) {
         const payload = vault.unpack(row.dados, 'fila_acesys');
         const found = (Array.isArray(payload) ? payload : payload.resultados).find((r) => r.ID === id);
         if (found) {
-          if (found.EXPIRA_EM > now()) out.set(id, vault.unpack(found.RESULTADO, context(cid, id)));
+          out.set(id, vault.unpack(found.RESULTADO, context(cid, id)));
           continue;
         }
       }
@@ -722,7 +740,6 @@ export function createStorage(ctx) {
     const decode = async (rows) => {
       for (const row of rows) {
         const id = str(row.ID);
-        if (str(row.EXPIRA_EM) <= now()) continue;
         const value = await blobText(row.RESULTADO);
         out.set(id, vault.unpack(value, context(cid, id)));
       }
@@ -737,7 +754,7 @@ export function createStorage(ctx) {
     try {
       await connect(company, false, async (q) => {
         const rows = await q(
-          `SELECT ID, RESULTADO, EXPIRA_EM FROM PORTAL_RESULTADOS WHERE EMPRESA_ID = ? AND ID IN (${missing.map(() => '?').join(', ')})`,
+          `SELECT ID, RESULTADO FROM PORTAL_RESULTADOS WHERE EMPRESA_ID = ? AND ID IN (${missing.map(() => '?').join(', ')})`,
           [cid, ...missing],
         );
         await decode(rows);
@@ -746,6 +763,29 @@ export function createStorage(ctx) {
       fail(503, 'ARMAZENAMENTO_INDISPONIVEL', 'Não foi possível ler os resultados armazenados no Acesys. Tente novamente.');
     }
     return out;
+  }
+
+  async function readConsultationRecord(company, c) {
+    const cid = company.id;
+    const id = sha256(JSON.stringify([cid, 'consulta', c.id]));
+    const job = one('SELECT dados,status FROM fila_acesys WHERE id=?', `resultado:${cid}:${c.id}`);
+    if (job?.status === 'pendente' && job.dados) {
+      const payload = vault.unpack(job.dados, 'fila_acesys');
+      const found = (Array.isArray(payload) ? [] : payload.versoes).find((v) => v.ID === id);
+      if (found) return vault.unpack(found.DADOS, context(cid, id));
+    }
+    if (simulated(company)) {
+      const row = one('SELECT dados FROM demo_acesys_versoes WHERE id=? AND empresa_id=?', id, cid);
+      return row ? vault.unpack(vault.unpack(row.dados, 'demo_acesys_versoes').DADOS, context(cid, id)) : null;
+    }
+    try {
+      return await connect(company, false, async (q) => {
+        const rows = await q(SQL.readVersion, [id, cid]);
+        return rows.length ? vault.unpack(await blobText(rows[0].DADOS), context(cid, id)) : null;
+      });
+    } catch {
+      fail(503, 'ARMAZENAMENTO_INDISPONIVEL', 'Não foi possível ler os resultados armazenados no Acesys. Tente novamente.');
+    }
   }
 
   async function readMonth(company, month) {
@@ -760,7 +800,7 @@ export function createStorage(ctx) {
     return Number(one(`SELECT COUNT(*) AS n FROM fila_acesys
       WHERE status='pendente' AND (
         (tipo='consumo' AND referencia=?) OR
-        (tipo='resultado' AND referencia IN (SELECT consulta_id FROM consumo_acesys WHERE mes=?))
+        (tipo IN ('resultado','estorno') AND referencia IN (SELECT consulta_id FROM consumo_acesys WHERE mes=?))
       )`, month, month)?.n ?? 0);
   }
 
@@ -779,20 +819,9 @@ export function createStorage(ctx) {
     };
   }
 
-  function retention() {
-    for (const company of companies.values()) {
-      if (configured(company)) enqueue(company.id, 'exclusao', 'retencao');
-    }
-  }
-
-  function discardExpired(c) {
-    const id = `resultado:${c.empresa_id}:${c.id}`;
-    run("UPDATE fila_acesys SET status='concluido',dados=NULL WHERE id=?", id);
-  }
-
   return {
-    configured, check, saveQuote, record, track, refund, flush, readResults, readMonth,
-    pendingForMonth, retry, status, retention, discardExpired, resultId,
+    configured, check, saveQuote, record, track, refund, flush, readResults, readConsultationRecord, readMonth,
+    pendingForMonth, retry, status, resultId,
     localMonthRows, snapshot,
     setDemoFailure(cid, enabled) {
       if (!demo) throw new Error('Somente demonstração.');

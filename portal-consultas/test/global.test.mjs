@@ -227,11 +227,32 @@ test('resultados e consumo ficam no Acesys; falhas são reenviadas sem duplicar'
   assert.equal(stored.data.itens.find((i) => i.produto === 'quod').quantidade, 1);
   assert.equal(stored.data.itens.find((i) => i.produto === 'sintegra').falhas, 1);
 
+  const lateQuote = await quote(a, await record(a), ['receita_cnpj'], 'atualizar');
+  f.app.storage.setDemoFailure('alfa', true);
+  const late = await a('/consultas', { orcamento_id: lateQuote.data.orcamento_id }, { 'Idempotency-Key': randomUUID() });
+  assert.equal(late.status, 202);
+  await f.app.idle();
+
   f.setTime(Date.parse(f.now()) + 91 * 24 * 3600_000);
   f.app.retention();
   await f.app.storage.flush(null, { force: true });
-  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_resultados').get().n, 0);
-  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_versoes').get().n, 0);
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_resultados').get().n, 4);
+  assert.equal(f.app.db.prepare("SELECT status FROM fila_acesys WHERE id=?").get(`resultado:alfa:${late.data.consulta_id}`).status, 'pendente');
+
+  f.app.storage.setDemoFailure('alfa', false);
+  await f.app.storage.flush(null, { force: true });
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_resultados').get().n, 5);
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_versoes').get().n, 10);
+  assert.equal(f.app.storage.status('alfa').pendentes, 0);
+  f.app.retention();
+
+  const returning = await f.login('alfa');
+  const historical = await returning(`/consultas/${first.id}`);
+  assert.equal(historical.status, 200, JSON.stringify(historical.data));
+  assert.equal(historical.data.itens.serasa.dados.score, 720);
+  assert.equal(historical.data.cadastro.nome, 'MERCADO HORIZONTE LTDA');
+  const other = await f.login('beta');
+  assert.equal((await other(`/consultas/${first.id}`)).status, 404);
 });
 
 test('fechamento mensal agrega empresas, reenvia falhas e registra somente a fatura da Acesys', async (t) => {

@@ -16,7 +16,7 @@ import { createAccounts, initAccounts } from './accounts.mjs';
 import { createRealProviders, providerMode, UFS } from './real-providers.mjs';
 import { localDay, startOfDay, localMonth, validDay, validMonth } from './time.mjs';
 import {
-  HttpError, fail, sha256, now, hashPassword, verifyPassword, sign, verifySignature,
+  HttpError, fail, sha256, now, hashPassword, verifyPassword, sign, verifySignature, displayDocument,
   documentType, monthStart, isObject, isMoney, normalizeDocument,
 } from './util.mjs';
 
@@ -797,9 +797,21 @@ export function createApp(options = {}) {
       i.armazenamento_id && i.dados === undefined ? i.armazenamento_id : null,
       i.anterior?.armazenamento_id && i.anterior.dados === undefined ? i.anterior.armazenamento_id : null,
     ]).filter(Boolean);
-    if (!refs.length || c.dados_excluidos) return c;
+    const archived = c.dados_excluidos && c.contrato === 2 && c.orcamento_id;
+    if (c.dados_excluidos && !archived) return c;
+    if (!refs.length && !archived) return c;
     const values = await storage.readResults(companies.get(c.empresa_id), refs);
     const out = structuredClone(c);
+    if (archived) {
+      const saved = await storage.readConsultationRecord(companies.get(c.empresa_id), c);
+      if (saved?.cadastro) {
+        out.cadastro = {
+          ...saved.cadastro,
+          documento: saved.cadastro.documento ? displayDocument(normalizeDocument(saved.cadastro.documento)) : '',
+        };
+        out.usuario = saved.usuario ?? null;
+      }
+    }
     for (const item of Object.values(out.itens)) {
       for (const target of [item, item.anterior].filter(Boolean)) {
         if (!target.armazenamento_id || target.dados !== undefined) continue;
@@ -808,6 +820,11 @@ export function createApp(options = {}) {
           // Preserve the consultation's own delivery metadata.
           for (const k of ['dados', 'fonte', 'atualizado_na_fonte_em', 'atualidade']) {
             if (value[k] !== undefined) target[k] = structuredClone(value[k]);
+          }
+          if (archived) {
+            for (const k of ['fornecedor', 'consultado_em', 'simulado']) {
+              if (target[k] === undefined && value[k] !== undefined) target[k] = value[k];
+            }
           }
         } else {
           target.resultado_indisponivel = true;
@@ -852,8 +869,8 @@ export function createApp(options = {}) {
       currentConfig, configAt, wallet, ledger, readConsultation,
       writeConsultation: saveConsultation, consultations, now, fetch: options.erpFetch,
       local: globalMode,
-      onConsultationRefund(c) {
-        if (c.contrato === 2) storage.refund(c);
+      onConsultationRefund(c, motivo) {
+        if (c.contrato === 2) storage.refund(c, motivo);
       },
     });
   } catch (err) {
@@ -1124,6 +1141,13 @@ export function createApp(options = {}) {
       for (const row of all('SELECT id,empresa_id,orcamento_id,dados FROM consultas WHERE criado<?', cutoff)) {
         const c = vault.unpack(row.dados, 'consultas');
         if (c.status === 'em_processamento' || c.dados_excluidos) continue;
+        // Keep local data until every pending write to Acesys has completed.
+        if (c.contrato === 2) {
+          const jobs = all(`SELECT status FROM fila_acesys WHERE empresa_id=? AND status='pendente'
+            AND tipo IN ('resultado','estorno') AND referencia=?`, c.empresa_id, c.id);
+          const tracked = one('SELECT consulta_id FROM consultas_armazenamento WHERE consulta_id=?', c.id);
+          if (jobs.length || tracked) continue;
+        }
         const retained = {
           id: c.id, empresa_id: c.empresa_id, usuario_id: c.usuario_id,
           criado_em: c.criado_em, finalizado_em: c.finalizado_em,
@@ -1144,8 +1168,20 @@ export function createApp(options = {}) {
         };
         if (c.contrato === 2) {
           retained.contrato = 2;
-          storage.discardExpired(c);
-          run('DELETE FROM consultas_armazenamento WHERE consulta_id=?', c.id);
+          retained.orcamento_id = c.orcamento_id ?? row.orcamento_id;
+          retained.cadastro_id = c.cadastro_id;
+          retained.finalidade = c.finalidade;
+          retained.armazenamento = c.armazenamento;
+          for (const [p, i] of Object.entries(c.itens)) {
+            if (i.armazenamento_id) retained.itens[p].armazenamento_id = i.armazenamento_id;
+            if (i.anterior?.armazenamento_id) {
+              retained.itens[p].anterior = {
+                armazenamento_id: i.anterior.armazenamento_id,
+                consultado_em: i.anterior.consultado_em,
+                desatualizado: true,
+              };
+            }
+          }
         }
         saveConsultation(retained);
         run('UPDATE orcamentos SET dados=? WHERE id=?', vault.pack({ expira_em: cutoff, dados_excluidos: true }, 'orcamentos'), row.orcamento_id);
@@ -1161,7 +1197,6 @@ export function createApp(options = {}) {
         const q = vault.unpack(row.dados, 'orcamentos');
         if (!q.expira_em || q.expira_em < now()) run('DELETE FROM orcamentos WHERE id=?', row.id);
       }
-      if (globalMode) storage.retention();
       return { consultas_excluidas: removed };
     });
   }
@@ -1884,6 +1919,7 @@ export function createApp(options = {}) {
                 fonte: r.fonte == null ? null : String(r.fonte).slice(0, 100),
                 numero: r.numero == null ? null : String(r.numero).slice(0, 100),
                 filial: r.filial == null ? null : String(r.filial).slice(0, 100),
+                documento: r.documento == null ? null : normalizeDocument(r.documento),
               },
             } : {}),
             usuario: user.nome, cadastro_id: quote.cadastro_id,

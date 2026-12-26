@@ -485,7 +485,7 @@ export function createBilling(ctx) {
     }
     c.estornada = true;
     c.estorno = { valor_centavos: amount, criado_em: now(), destino: destination };
-    ctx.onConsultationRefund?.(c);
+    ctx.onConsultationRefund?.(c, e.motivo);
     writeConsultation(c);
     putRecord(cid, 'estorno_consulta', c.id, { valor_centavos: amount, destino: destination });
     if (amount) ledger(cid, 'estorno_consulta', amount, c.modalidade, c.id,

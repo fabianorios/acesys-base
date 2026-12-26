@@ -53,9 +53,11 @@ Cada empresa tem sua própria conexão. Não é necessário vincular cada empres
 4. Configure `fonte.armazenamento` de cada empresa, como em [`config/portal.example.json`](config/portal.example.json), e defina as credenciais separadas no ambiente.
 5. Inicie o portal. Antes de gerar um orçamento e antes de confirmar uma consulta, ele verifica a conexão, as tabelas, a identidade da instalação e as permissões.
 
-O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL` e `PORTAL_VERSOES`. O usuário `PORTAL_RW` pode inserir e excluir resultados e registros de versão, e inserir e atualizar o consumo mensal. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
+O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL` e `PORTAL_VERSOES`. O usuário `PORTAL_RW` pode inserir resultados e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
 
-Os resultados são gravados criptografados com AES-256-GCM. Antes da gravação, o portal mantém uma cópia criptografada em uma fila persistente. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, a cópia local do resultado é removida. Sem armazenamento configurado, as novas consultas ficam desativadas.
+Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
+
+Antes da gravação, o portal mantém uma cópia criptografada na fila persistente `fila_acesys`, no banco do próprio portal. A fila sobrevive a reinicializações e é verificada a cada 15 segundos. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, a cópia local do resultado é removida. Sem armazenamento configurado, as novas consultas ficam desativadas.
 
 O mapeamento exige:
 
@@ -234,7 +236,7 @@ A produção exige criptografia, cookies seguros, segredo do ERP e configuraçã
 
 ### Criptografia, auditoria e retenção
 
-Com `PORTAL_ENCRYPTION_KEY`, consultas, orçamentos, cache, cobranças, convites, documentos avulsos e segredos são armazenados com AES-256-GCM. Ao iniciar com a chave, o portal criptografa os dados antigos. Para trocar a chave, coloque a nova em `PORTAL_ENCRYPTION_KEY` e a anterior em `PORTAL_ENCRYPTION_KEYS_PREVIOUS` (separadas por vírgula) e inicie o portal. Mantenha a chave anterior enquanto houver resultados gravados com ela no Firebird, por pelo menos 90 dias. A demonstração cria automaticamente um arquivo `<banco>.demo-key`.
+Com `PORTAL_ENCRYPTION_KEY`, consultas, orçamentos, cache, cobranças, convites, documentos avulsos e segredos são armazenados com AES-256-GCM. Ao iniciar com a chave, o portal criptografa os dados antigos. Para trocar a chave, coloque a nova em `PORTAL_ENCRYPTION_KEY` e a anterior em `PORTAL_ENCRYPTION_KEYS_PREVIOUS` (separadas por vírgula) e inicie o portal. Mantenha a chave anterior enquanto houver backups ou dados antigos no Firebird gravados com ela. A demonstração cria automaticamente um arquivo `<banco>.demo-key`.
 
 Credenciais de fornecedores e do Firebird também podem ser gravadas criptografadas no banco. Variáveis de ambiente têm prioridade sobre esses valores.
 
@@ -246,7 +248,7 @@ node src/server.mjs retencao
 
 Pare o servidor SQLite antes de executar comandos de manutenção. No PostgreSQL, os comandos de manutenção podem ser executados com o servidor ativo.
 
-Após 90 dias, o portal exclui os dados pessoais das consultas e mantém somente os valores necessários ao faturamento. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
+Após 90 dias, o portal exclui os dados pessoais das consultas em seu próprio banco e mantém os valores necessários ao faturamento e as referências aos dados no Acesys. Consultas com gravação pendente aguardam a conclusão do envio. Essa limpeza não apaga dados do Acesys, e o portal continua carregando de lá os resultados antigos quando o usuário abre a consulta. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
 
 ### Backup e PostgreSQL
 

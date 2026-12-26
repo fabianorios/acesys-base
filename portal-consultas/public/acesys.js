@@ -10,7 +10,7 @@ const costMoney = (v) => v == null ? '—' : new Intl.NumberFormat('pt-BR', {
 }).format(v / 100);
 
 function storageStatusView(c) {
-  if (!c.armazenamento || c.dados_excluidos) return '';
+  if (!c.armazenamento || (c.dados_excluidos && c.contrato !== 2)) return '';
   const s = c.armazenamento.status;
   return `<p class="small ${s === 'falhou' ? 'alert' : 'muted'}" data-testid="armazenamento">
     ${s === 'gravado' ? 'Resultados e consumo armazenados no Acesys.'

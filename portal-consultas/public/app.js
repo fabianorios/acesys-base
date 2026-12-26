@@ -311,7 +311,7 @@ function resultView(c) {
     <div class="card-head"><div><h2>Resultado da consulta</h2>
       <p class="muted small">${esc(c.cadastro.nome)} · ${esc(c.cadastro.documento)} · ${esc(date(c.criado_em))}</p></div>
       ${badge(c.status)}</div>
-    <p class="muted small">${Object.values(c.itens).some(i => i.simulado) ? 'Dados simulados para demonstração. ' : ''}${c.dados_excluidos ? 'Os dados desta consulta foram excluídos após o período de retenção. ' : ''}Finalidade: ${esc(purposes[c.finalidade] || c.finalidade)}.</p>
+    <p class="muted small">${Object.values(c.itens).some(i => i.simulado) ? 'Dados simulados para demonstração. ' : ''}${c.dados_excluidos ? (c.contrato === 2 ? 'Consulta antiga carregada do Acesys. ' : 'Os dados desta consulta foram excluídos após o período de retenção. ') : ''}Finalidade: ${esc(purposes[c.finalidade] || c.finalidade)}.</p>
     ${storageStatusView(c)}
     ${c.estornada ? `<p class="alert info">Consulta estornada: ${money(c.estorno?.valor_centavos)}.</p>` : ''}
     <div class="results">${Object.values(c.itens).map((i) => `<article class="result">
