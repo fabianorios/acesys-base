@@ -37,11 +37,13 @@ export function postgresSchema(sqlite) {
   }
   tables.forEach(visit);
   const result = ordered.map((t) => t.sql
+    .replace(/^CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS)/i, 'CREATE TABLE IF NOT EXISTS ')
     .replace(/INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT/gi, 'BIGSERIAL PRIMARY KEY')
     .replace(/\bINTEGER\b/gi, 'BIGINT')
     .replace(/\bREAL\b/gi, 'DOUBLE PRECISION'));
   result.push('ALTER TABLE consultas ADD COLUMN IF NOT EXISTS rowid BIGSERIAL');
-  result.push(...rows.filter((r) => r.type === 'index').map((r) => r.sql));
+  result.push(...rows.filter((r) => r.type === 'index').map((r) =>
+    r.sql.replace(/^CREATE\s+(UNIQUE\s+)?INDEX\s+(?!IF\s+NOT\s+EXISTS)/i, 'CREATE $1INDEX IF NOT EXISTS ')));
   return { sql: result, tables: ordered.map((t) => t.name) };
 }
 

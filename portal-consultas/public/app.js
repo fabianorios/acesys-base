@@ -390,7 +390,7 @@ function billingView() {
 
   html += chargesView();
 
-  if (state.me.demo && ['completo', 'administrador'].includes(state.me.usuario.perfil)) {
+  if (state.me.demo && !state.me.integracao_erp && ['completo', 'administrador'].includes(state.me.usuario.perfil)) {
     html += `<section class="card"><div class="card-head"><div><h2>Simular envio do ERP AHR</h2>
       <p class="muted small">Disponível somente na demonstração. Os eventos passam pela mesma verificação de assinatura da integração.</p></div></div>
       ${c ? `<form id="demo-config" class="demo-form">
@@ -689,3 +689,7 @@ document.addEventListener('click', (event) => {
   }
   render();
 })();
+
+window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#convite=')) location.reload();
+});

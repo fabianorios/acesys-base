@@ -301,3 +301,56 @@ test('mensalidade pré-paga não credita saldo e cancelamento preserva dívida p
   assert.equal((await f.erp(1, 'cobranca.cancelada', { referencia: post.id, motivo: 'Cancelado' })).status, 200);
   assert.equal((await b('/carteira')).data.pospago_usado_centavos, 1000);
 });
+
+test('preço padrão e meio de pagamento definidos pelo ERP', async (t) => {
+  const f = await fixture(t);
+  const a = await f.login();
+  await f.configure(0, { produtos: [{ produto: 'quod', preco_centavos: 350, usar_preco_padrao: true }] });
+  const q = await f.consult(a, ['quod']);
+  assert.equal(q.data.cobranca.cobrado_centavos, 350);
+
+  const wrong = await a('/carteira/recargas', { valor_centavos: 1000, meio: 'boleto' });
+  assert.equal(wrong.status, 409);
+  assert.equal((await a('/faturamento')).data.cobrancas.length, 0);
+  const top = await a('/carteira/recargas', { valor_centavos: 1000 });
+  assert.equal(top.status, 201);
+  assert.equal(top.data.meio, 'pix');
+  assert.equal((await a('/demo/cobranca', { acao: 'pagar', referencia: top.data.id })).status, 409);
+  assert.equal((await a('/demo/erp', { acao: 'creditar' })).status, 409);
+  assert.equal((await a('/demo/documentos', { permitir: true })).status, 409);
+
+  assert.equal((await f.erp(0, 'nfse.emitida', { referencia: top.data.id, numero: '900', valor_centavos: 1000 })).status, 200);
+  assert.equal((await f.erp(0, 'nfse.cancelada', { referencia: top.data.id, numero: '900' })).status, 200);
+  const rec = await f.erp(0, 'conciliacao.consultar', { mes: '2026-12' });
+  assert.equal(rec.data.resumo.consumido_pre_pago_centavos, 350);
+  assert.equal(rec.data.carteira.divida_estorno_centavos, 0);
+});
+
+test('resumo líquido pré-pago, dívida de estorno e cancelamento de NFS-e', async (t) => {
+  const f = await fixture(t);
+  const a = await f.login();
+  const b = await f.login('beta');
+  const c1 = (await f.consult(a, ['receita_cnpj'])).data;
+  await f.consult(a, ['sintegra']);
+  await f.consult(b, ['serasa']);
+  let rec = await f.erp(0, 'conciliacao.consultar', { mes: '2026-12' });
+  assert.equal(rec.data.resumo.consumido_pre_pago_centavos, 100);
+  assert.equal(rec.data.carteira.divida_estorno_centavos, 0);
+
+  await f.erp(0, 'consulta.estornada', { consulta_id: c1.id, motivo: 'Teste' });
+  const manual = await a('/faturamento/resumo', { mes: '2026-12' });
+  assert.equal(manual.data.resumo.consumido_pre_pago_centavos, 50);
+  await f.app.billing.flush();
+  assert.equal(f.sent.find((e) => e.tipo === 'consumo.resumo').consumido_pre_pago_centavos, 50);
+  rec = await f.erp(0, 'conciliacao.consultar', { mes: '2026-12' });
+  assert.equal(rec.data.resumo.consumido_pre_pago_centavos, 50);
+  assert.equal((await f.erp(1, 'conciliacao.consultar', { mes: '2026-12' })).data.resumo.consumido_pre_pago_centavos, 0);
+
+  const invoice = { referencia: 'resumo-2026-12', numero: '900', valor_centavos: 50 };
+  assert.equal((await f.erp(0, 'nfse.emitida', invoice)).status, 200);
+  const cancel = { referencia: invoice.referencia, numero: invoice.numero };
+  assert.equal((await f.erp(1, 'nfse.cancelada', cancel)).status, 404);
+  const cancelled = await f.erp(0, 'nfse.cancelada', cancel);
+  assert.equal(cancelled.data.status, 'aplicado');
+  assert.equal((await a('/faturamento')).data.notas_fiscais[0].status, 'cancelada');
+});

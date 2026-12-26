@@ -1,0 +1,37 @@
+{
+  "fornecedores": {
+    "serasa_direto": {
+      "nome": "Serasa direto",
+      "custos_centavos": { "serasa": 790 },
+      "consultas": {
+        "serasa": {
+          "url": "https://api.fornecedor.example/substitua-pelo-caminho-contratado",
+          "metodo": "POST",
+          "cabecalhos_env": { "Authorization": "PORTAL_SERASA_DIRETO_TOKEN" },
+          "prefixos_cabecalhos": { "Authorization": "Bearer " },
+          "corpo": { "documento": "${documento}" },
+          "atualidade": "consulta_atual",
+          "fonte": "Serasa Experian",
+          "resposta": {
+            "sucesso": { "caminho": "status", "valores": ["ok"] },
+            "falhas_antes_processamento": [],
+            "documento": "documento",
+            "campos": {
+              "score": "resultado.score",
+              "quantidade_pendencias": "resultado.pendencias"
+            }
+          }
+        }
+      }
+    }
+  },
+  "ordem": {
+    "serasa": ["getbyte"],
+    "protestos": ["directdata", "getbyte"]
+  },
+  "limite_custo_centavos": {
+    "protestos": 390
+  },
+  "ufs": {},
+  "empresas": {}
+}

@@ -112,7 +112,9 @@ function chargesView() {
       ${f.integracao === 'desativada' ? '<p class="muted">A solicitação de recargas pelo portal ainda não está habilitada. Entre em contato com a equipe AHR.</p>' :
       `<form data-form="recarga" class="form-grid">
         ${field('Valor da recarga (R$)', 'valor', '50.00', 'number', 'min="5" max="10000000" step="0.01" required')}
-        ${selectField('Meio de pagamento', 'meio', [['pix', 'Pix'], ['boleto', 'Boleto']], b.meio)}
+        <div class="field"><label for="f-recarga-meio">Meio de pagamento</label>
+          <select id="f-recarga-meio" disabled><option>${b.meio === 'pix' ? 'Pix' : 'Boleto'}</option></select>
+          <input type="hidden" name="meio" value="${esc(b.meio)}"></div>
         <div class="field align-end"><button class="btn" ${dis()}>Solicitar recarga</button></div>
       </form>`}</section>`;
   }
@@ -137,7 +139,7 @@ function chargesView() {
       ${open && safeUrl(e?.pdf_url) ? ` <a class="btn secondary small-btn" href="${esc(safeUrl(e.pdf_url))}" target="_blank" rel="noopener noreferrer">Abrir PDF</a>` : ''}
       ${ch.envio && ch.envio.status !== 'enviado' ? `<p class="small muted">${ch.envio.status === 'conflito' ? 'O ERP AHR informou um conflito no envio desta cobrança.' : 'Envio ao ERP AHR pendente. O portal tentará novamente automaticamente.'}</p>` : ''}
       ${ch.motivo ? `<p class="small muted">Motivo: ${esc(ch.motivo)}</p>` : ''}
-      ${state.me.demo ? `<div class="actions section-space">
+      ${state.me.demo && f.integracao === 'demonstracao' ? `<div class="actions section-space">
         ${open ? `<button class="btn secondary small-btn" data-demo-charge="pagar" data-id="${esc(ch.id)}" ${dis()}>Simular pagamento</button>
         <button class="btn secondary small-btn" data-demo-charge="cancelar" data-id="${esc(ch.id)}" ${dis()}>Simular cancelamento</button>` : ''}
         ${ch.status === 'paga' ? `<button class="btn secondary small-btn" data-demo-charge="nfse" data-id="${esc(ch.id)}" ${dis()}>Simular NFS-e</button>
@@ -184,7 +186,7 @@ function chargesView() {
     }).join('')}</tbody></table></div>` : '<div class="empty">Nenhuma NFS-e emitida.</div>'}
   </section>`;
 
-  if (state.me.demo && c) {
+  if (state.me.demo && !state.me.integracao_erp && c) {
     html += `<section class="card"><div class="card-head"><div><h2>Documentos não cadastrados</h2>
       <p class="muted small">Simule a liberação, pelo ERP AHR, de consultas a documentos que ainda não estão no Acesys.</p></div></div>
       <button class="btn secondary" data-g="demo-documentos" ${dis()}>${c.permitir_nao_cadastrados ? 'Desativar consulta de documentos não cadastrados' : 'Permitir consulta de documentos não cadastrados'}</button>

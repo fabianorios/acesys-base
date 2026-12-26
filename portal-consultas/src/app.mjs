@@ -72,9 +72,13 @@ function validateConfig(e) {
   }
   const seen = new Set();
   for (const p of e.produtos) {
-    onlyKeys(p, ['produto', 'preco_centavos', 'limite_mensal_centavos'], 'Produto');
+    onlyKeys(p, ['produto', 'preco_centavos', 'limite_mensal_centavos', 'usar_preco_padrao'], 'Produto');
     if (!productExists(p.produto) || seen.has(p.produto) || !isMoney(p.preco_centavos)) {
       fail(400, 'ENTRADA_INVALIDA', 'Produto ou preço inválido.');
+    }
+    // O ERP envia o preço já resolvido; este campo apenas identifica sua origem.
+    if (p.usar_preco_padrao !== undefined && typeof p.usar_preco_padrao !== 'boolean') {
+      fail(400, 'ENTRADA_INVALIDA', 'Origem do preço inválida.');
     }
     if (p.limite_mensal_centavos !== undefined && p.limite_mensal_centavos !== null && !isMoney(p.limite_mensal_centavos)) {
       fail(400, 'ENTRADA_INVALIDA', 'Limite mensal do produto inválido.');
@@ -1130,6 +1134,11 @@ export function createApp(options = {}) {
         return send(200, { ok: true });
       }
 
+      if (demo && billing.enabled && method === 'POST' &&
+          ['/api/v1/demo/cobranca', '/api/v1/demo/documentos', '/api/v1/demo/erp'].includes(path)) {
+        fail(409, 'INTEGRACAO_ATIVA', 'O portal está integrado ao ERP AHR. Faça esta operação no ERP.');
+      }
+
       if (demo && method === 'POST' && path === '/api/v1/demo/cobranca') {
         requireFinance();
         const c = billing.getCharge(cid, body.referencia);
@@ -1199,6 +1208,7 @@ export function createApp(options = {}) {
           },
           empresa: { id: cid, nome: company.nome, fonte: company.fonte.tipo },
           demo,
+          integracao_erp: billing.enabled,
           fornecedores: providers.real ? 'real' : 'simulado',
           acesso_financeiro: finance,
           configuracao: visibleConfig,

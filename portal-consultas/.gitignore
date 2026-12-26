@@ -3,3 +3,5 @@ data/
 .env
 .env.*
 config/portal.json
+*.sqlite*
+*.enc

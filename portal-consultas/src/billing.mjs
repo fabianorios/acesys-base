@@ -201,6 +201,9 @@ export function createBilling(ctx) {
           return view(c);
         }
       }
+      if (meio !== config.faturamento.meio) {
+        fail(409, 'MEIO_PAGAMENTO_INVALIDO', 'Use o meio de pagamento definido no cadastro da empresa no ERP AHR.');
+      }
       const c = {
         id: randomUUID(), empresa_id: cid, tipo: 'recarga', status: 'solicitada',
         criado_em: now(), valor_centavos: body.valor_centavos, meio,

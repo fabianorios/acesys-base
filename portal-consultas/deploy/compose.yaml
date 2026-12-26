@@ -1,0 +1,29 @@
+# Execute a partir de portal-consultas:
+# docker compose -f deploy/compose.yaml up -d --build
+services:
+  portal:
+    build: ..
+    restart: unless-stopped
+    env_file:
+      - /etc/portal-consultas/portal.env
+    environment:
+      PORTAL_HOST: "0.0.0.0"
+      PORTAL_PORT: "3200"
+      PORTAL_DB: /data/portal.sqlite
+      PORTAL_CONFIG: /config/portal.json
+    ports:
+      - "127.0.0.1:3200:3200"
+    volumes:
+      - portal-data:/data
+      - /etc/portal-consultas/portal.json:/config/portal.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 60s
+
+volumes:
+  portal-data:
