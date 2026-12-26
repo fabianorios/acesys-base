@@ -519,6 +519,7 @@ export function createApp(options = {}) {
       ['cobrancas_acesys', 'dados', ['referencia']],
       ['demo_acesys_resultados', 'dados', ['id']],
       ['demo_acesys_versoes', 'dados', ['id']],
+      ['demo_acesys_detalhes', 'dados', ['id']],
     ];
     let changed = false;
     db.exec('PRAGMA secure_delete = ON');
@@ -810,6 +811,18 @@ export function createApp(options = {}) {
           documento: saved.cadastro.documento ? displayDocument(normalizeDocument(saved.cadastro.documento)) : '',
         };
         out.usuario = saved.usuario ?? null;
+        out.finalidade = saved.finalidade ?? c.finalidade;
+        if (saved.modo) out.modo = saved.modo;
+        for (const item of saved.itens ?? []) {
+          const target = out.itens[item.produto];
+          if (!target) continue;
+          if (item.comercial) target.comercial = item.comercial;
+          if (item.fornecedor) target.fornecedor_id = item.fornecedor;
+          if (item.fornecedor_nome) target.fornecedor = item.fornecedor_nome;
+          if (item.consultado_em) target.consultado_em = item.consultado_em;
+          if (item.erro) target.erro = item.erro;
+          if (item.simulado !== undefined) target.simulado = item.simulado;
+        }
       }
     }
     for (const item of Object.values(out.itens)) {
@@ -869,8 +882,8 @@ export function createApp(options = {}) {
       currentConfig, configAt, wallet, ledger, readConsultation,
       writeConsultation: saveConsultation, consultations, now, fetch: options.erpFetch,
       local: globalMode,
-      onConsultationRefund(c, motivo) {
-        if (c.contrato === 2) storage.refund(c, motivo);
+      onConsultationRefund(c, motivo, consumption) {
+        if (c.contrato === 2) storage.refund(c, motivo, consumption);
       },
     });
   } catch (err) {
@@ -1455,7 +1468,7 @@ export function createApp(options = {}) {
         }
         if (method === 'POST' && path === '/api/v1/acesys/estornos') {
           const target = body.empresa_id ?? cid;
-          const result = refundConsultation(target, body.consulta_id, body.motivo);
+          const result = await refundConsultation(target, body.consulta_id, body.motivo);
           accounts.audit(target, user.id, 'consulta.estornada', body.consulta_id);
           await persistStorage(target);
           return send(200, result);
@@ -1950,9 +1963,20 @@ export function createApp(options = {}) {
         const rows = all('SELECT dados FROM consultas WHERE empresa_id=? ORDER BY criado DESC, rowid DESC', cid);
         const visible = rows.map((r) => vault.unpack(r.dados, 'consultas')).filter((c) => canView(c, user));
         const start = (page - 1) * 20;
+        const selected = visible.slice(start, start + 20);
+        const archived = selected.filter((c) => c.dados_excluidos && c.contrato === 2 && c.orcamento_id);
+        const saved = archived.length ? await storage.readConsultationRecords(company, archived) : new Map();
         return send(200, {
-          consultas: visible.slice(start, start + 20).map((c) => {
+          consultas: selected.map((c) => {
             const v = consultationView(c, user);
+            const record = saved.get(c.id);
+            if (record?.cadastro) {
+              v.cadastro = {
+                nome: record.cadastro.nome ?? '',
+                documento: record.cadastro.documento ? displayDocument(normalizeDocument(record.cadastro.documento)) : '',
+                numero: record.cadastro.numero ?? '',
+              };
+            }
             return {
               id: v.id, criado_em: v.criado_em, status: v.status,
               cadastro: { nome: v.cadastro.nome, documento: v.cadastro.documento, numero: v.cadastro.numero },
@@ -2100,18 +2124,20 @@ export function createApp(options = {}) {
     await maintenanceTask;
   }
 
-  function refundConsultation(cid, consultationId, motivo) {
+  async function refundConsultation(cid, consultationId, motivo) {
     if (!companies.has(cid)) fail(404, 'NAO_ENCONTRADO', 'Empresa não encontrada.');
     const c = readConsultation(cid, consultationId);
     if (!c) fail(404, 'NAO_ENCONTRADO', 'Consulta não encontrada nesta empresa.');
     if (!c.estornada && !(c.cobranca?.cobrado_centavos > 0)) {
       fail(409, 'SEM_COBRANCA', 'Esta consulta não teve valor cobrado.');
     }
+    const consumption = c.contrato === 2 && !c.estornada && c.status !== 'em_processamento'
+      ? await storage.readConsumption(companies.get(cid), c) : null;
     return transaction(() => billing.refundConsultation(cid, {
       evento_id: randomUUID(), tipo: 'consulta.estornada',
       erp_cliente_id: wallet(cid).erp_cliente_id,
       consulta_id: consultationId, motivo,
-    }));
+    }, consumption));
   }
 
   return {

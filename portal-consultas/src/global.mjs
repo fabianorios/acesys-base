@@ -333,7 +333,7 @@ export function createGlobal(ctx) {
     return aggregate(all(`SELECT produto,versao AS versao_configuracao,fornecedor,
       SUM(quantidade) AS quantidade,SUM(franquia) AS franquia,
       SUM(estornada) AS quantidade_estornada,SUM(custo) AS custo_centavos
-      FROM consumo_acesys WHERE mes=? GROUP BY produto,versao,fornecedor`, month));
+      FROM consumo_agregado WHERE mes=? GROUP BY produto,versao,fornecedor`, month));
   }
 
   function calculate(items, month) {

@@ -178,16 +178,31 @@ test('Firebird real: instalação, permissões restritas, gravação, leitura e 
     await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_CONSUMO_MENSAL'));
     await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_RESULTADOS'));
     await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_VERSOES'));
+    await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_CONSUMO_DETALHADO'));
   });
 
-  app.refundConsultation(company.id, first.id, 'Conferência de estorno');
+  await app.refundConsultation(company.id, first.id, 'Conferência de estorno');
   await app.storage.flush(null, { force: true });
   await as('PORTAL_RO', 'localtest123', async (conn) => {
     const rows = await conn.queryAsync("SELECT DADOS FROM PORTAL_VERSOES WHERE TIPO = 'estorno'");
     assert.equal(rows.length, 1);
     const value = rows[0].DADOS ?? rows[0].dados;
     assert.equal(JSON.parse(String(value)).motivo, 'Conferência de estorno');
+    const details = (await conn.queryAsync('SELECT * FROM PORTAL_CONSUMO_DETALHADO'))
+      .map((row) => Object.fromEntries(Object.entries(row).map(([k, x]) => [k.toUpperCase(), x])));
+    assert.equal(details.length, 4);
+    assert.equal(details.reduce((n, d) => n + Number(d.QUANTIDADE), 0), 2);
+    assert.equal(details.reduce((n, d) => n + Number(d.QTD_CACHE), 0), 1);
+    assert.equal(details.reduce((n, d) => n + Number(d.QTD_ESTORNADA), 0), 1);
+    await assert.rejects(conn.queryAsync('DELETE FROM PORTAL_CONSUMO_DETALHADO'));
   });
+  assert.equal(Number(app.db.prepare('SELECT COUNT(*) AS n FROM consumo_acesys').get().n), 0);
+  const local = app.db.prepare('SELECT quantidade,estornada,cache FROM consumo_agregado').all();
+  assert.equal(local.length, 1);
+  assert.equal(Number(local[0].quantidade), 2);
+  assert.equal(Number(local[0].estornada), 1);
+  await app.refundConsultation(company.id, first.id, 'Repetição');
+  await app.storage.flush(null, { force: true });
 
   const month = localMonth(new Date(time).toISOString());
   time = Date.parse(monthRange(addMonths(month, 1))[0]);

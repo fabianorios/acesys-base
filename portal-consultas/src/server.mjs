@@ -95,7 +95,7 @@ async function main() {
       } else if (args[0] === 'estornar-consulta') {
         const [, empresa, consulta, ...motivo] = args;
         if (!empresa || !consulta || !motivo.length) throw new Error('Uso: node src/server.mjs estornar-consulta EMPRESA CONSULTA_ID MOTIVO.');
-        result = app.refundConsultation(empresa, consulta, motivo.join(' '));
+        result = await app.refundConsultation(empresa, consulta, motivo.join(' '));
         await app.storage.flush(empresa);
       } else if (args[0] === 'fechar-mes') {
         if (!args[1]) throw new Error('Uso: node src/server.mjs fechar-mes AAAA-MM.');

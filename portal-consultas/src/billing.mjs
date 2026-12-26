@@ -454,7 +454,7 @@ export function createBilling(ctx) {
     return { status: 'aplicado', estorno_id: e.estorno_id, divida_centavos: adjustments(cid).divida };
   }
 
-  function consultationRefund(cid, e) {
+  function consultationRefund(cid, e, consumption = null) {
     onlyKeys(e, [...baseKeys, 'consulta_id', 'motivo'], 'Estorno de consulta');
     check(validString(e.consulta_id, 120) && validString(e.motivo, 1000));
     const c = readConsultation(cid, e.consulta_id);
@@ -485,7 +485,7 @@ export function createBilling(ctx) {
     }
     c.estornada = true;
     c.estorno = { valor_centavos: amount, criado_em: now(), destino: destination };
-    ctx.onConsultationRefund?.(c, e.motivo);
+    ctx.onConsultationRefund?.(c, e.motivo, consumption);
     writeConsultation(c);
     putRecord(cid, 'estorno_consulta', c.id, { valor_centavos: amount, destino: destination });
     if (amount) ledger(cid, 'estorno_consulta', amount, c.modalidade, c.id,

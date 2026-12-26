@@ -352,3 +352,119 @@ test('Acesys administra recargas dos clientes finais sem enviar dados ao ERP', a
   assert.equal((await admin('/acesys/pagamentos', payment)).data.status, 'duplicado');
   assert.equal((await a('/carteira')).data.saldo_pre_pago_centavos, 23000);
 });
+
+test('portal mantém consumo agregado e estorna uma única vez com dados do Acesys', async (t) => {
+  const { openDatabase } = await import('../src/app.mjs');
+  const db = openDatabase(':memory:');
+  const f = await fixture(t, { database: db });
+  await f.erp(configuration(f));
+  const a = await f.login('alfa');
+  const admin = await f.login('admin');
+
+  const first = await consult(f, a, ['serasa', 'receita_cnpj']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM consumo_acesys').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_detalhes').get().n, 2);
+
+  const history = await a('/consultas');
+  assert.equal(history.status, 200);
+  assert.equal(history.data.consultas[0].cadastro.nome, 'MERCADO HORIZONTE LTDA');
+
+  // Acesys unavailable: refund must not change the wallet or the totals.
+  const before = (await a('/carteira')).data.saldo_pre_pago_centavos;
+  const saved = db.prepare('SELECT * FROM demo_acesys_detalhes').all();
+  db.prepare('DELETE FROM demo_acesys_detalhes').run();
+  const unavailable = await admin('/acesys/estornos', { empresa_id: 'alfa', consulta_id: first.id, motivo: 'Teste' });
+  assert.equal(unavailable.status, 409);
+  assert.equal((await a('/carteira')).data.saldo_pre_pago_centavos, before);
+  for (const r of saved) {
+    db.prepare('INSERT INTO demo_acesys_detalhes(id,empresa_id,consulta_id,dados) VALUES(?,?,?,?)')
+      .run(r.id, r.empresa_id, r.consulta_id, r.dados);
+  }
+
+  f.app.storage.setDemoFailure('alfa', true);
+  const refunds = await Promise.all([1, 2].map(() =>
+    admin('/acesys/estornos', { empresa_id: 'alfa', consulta_id: first.id, motivo: 'Teste simultâneo' })));
+  assert.deepEqual(refunds.map((r) => r.status), [200, 200]);
+  assert.equal(refunds.filter((r) => r.data.status === 'duplicado').length, 1);
+  const month = localMonth(f.now());
+  assert.equal(f.app.storage.pendingForMonth(month) > 0, true);
+  f.app.storage.setDemoFailure('alfa', false);
+  await f.app.storage.flush(null, { force: true });
+  await f.app.storage.flush(null, { force: true });
+  assert.equal(f.app.storage.pendingForMonth(month), 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_detalhes').get().n, 4);
+  const totals = await f.app.storage.readMonth(f.companies[0], month);
+  assert.equal(totals.reduce((n, r) => n + r.quantidade, 0), 2);
+  assert.equal(totals.reduce((n, r) => n + r.quantidade_estornada, 0), 2);
+});
+
+test('consumo detalhado anterior é transferido na inicialização sem alterar totais', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createVault } = await import('../src/security.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'portal-migracao-'));
+  const encryptionKey = '11'.repeat(32);
+  const vault = createVault(encryptionKey);
+  const options = { demo: true, delayMs: 0, dbPath: join(dir, 'portal.sqlite'), encryptionKey };
+  let app;
+  try {
+    app = createApp(options);
+    const db = app.db;
+    const user = db.prepare("SELECT id FROM usuarios WHERE email='alfa@demo.local'").get().id;
+    const created = '2026-12-20T12:00:00.000Z';
+    const c = {
+      id: 'antiga', empresa_id: 'alfa', usuario_id: user, contrato: 2,
+      orcamento_id: 'orcamento-antigo', cadastro_id: 'cadastro',
+      criado_em: created, finalizado_em: created, status: 'concluida', modalidade: 'pre_pago',
+      versao_configuracao: 1, finalidade: 'analise_credito',
+      cadastro: { nome: 'CLIENTE ANTIGO', documento: '', numero: '1' },
+      cobranca: { reservado_centavos: 1382, cobrado_centavos: 1382, liberado_centavos: 0 },
+      itens: { serasa: {
+        produto: 'serasa', status: 'sucesso', preco_centavos: 1382, cobrado_centavos: 1382,
+        comercial: { fornecedor: 'getbyte', custo_centavos: 790 },
+      } },
+      armazenamento: { status: 'gravado' },
+    };
+    db.prepare('INSERT INTO orcamentos(id,empresa_id,usuario_id,dados) VALUES(?,?,?,?)')
+      .run(c.orcamento_id, 'alfa', user, vault.pack({ cadastro: c.cadastro }, 'orcamentos'));
+    db.prepare('INSERT INTO consultas(id,empresa_id,usuario_id,orcamento_id,chave,criado,dados) VALUES(?,?,?,?,?,?,?)')
+      .run(c.id, 'alfa', user, c.orcamento_id, 'chave-antiga', created, vault.pack(c, 'consultas'));
+    db.prepare(`INSERT INTO consumo_acesys
+      (id,empresa_id,consulta_id,mes,produto,versao,fornecedor,quantidade,valor,custo)
+      VALUES('antiga:serasa:getbyte','alfa','antiga','2026-12','serasa',1,'getbyte',1,1382,790)`).run();
+    db.prepare("INSERT INTO meses_acesys(empresa_id,mes,revisao) VALUES('alfa','2026-12',1)").run();
+    db.prepare("DELETE FROM meta WHERE chave='consultas_acesys_compactadas'").run();
+    await app.close();
+    app = null;
+
+    app = createApp(options);
+    assert.equal(Number(app.db.prepare('SELECT COUNT(*) AS n FROM consumo_acesys').get().n), 0);
+    assert.equal(app.storage.pendingForMonth('2026-12'), 1);
+    const local = vault.unpack(app.db.prepare("SELECT dados FROM consultas WHERE id='antiga'").get().dados, 'consultas');
+    assert.equal(local.cadastro.nome, '');
+    assert.equal(local.itens.serasa.comercial, undefined);
+    assert.equal(local.cobranca.cobrado_centavos, 1382);
+
+    app.storage.setDemoFailure('alfa', true);
+    await app.storage.flush(null, { force: true });
+    assert.equal(app.storage.pendingForMonth('2026-12'), 1);
+    app.storage.setDemoFailure('alfa', false);
+    await app.storage.flush(null, { force: true });
+    await app.close();
+    app = null;
+
+    app = createApp(options);
+    await app.storage.flush(null, { force: true });
+    assert.equal(Number(app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_detalhes').get().n), 1);
+    assert.equal(app.storage.localMonthRows('alfa', '2026-12')[0].quantidade, 1);
+    assert.equal(app.storage.localMonthRows('alfa', '2026-12')[0].valor, 1382);
+    assert.equal((await app.refundConsultation('alfa', 'antiga', 'Estorno após migração')).status, 'aplicado');
+    assert.equal((await app.refundConsultation('alfa', 'antiga', 'Repetição')).status, 'duplicado');
+    await app.storage.flush(null, { force: true });
+    assert.equal(Number(app.db.prepare('SELECT COUNT(*) AS n FROM demo_acesys_detalhes').get().n), 2);
+  } finally {
+    if (app) await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

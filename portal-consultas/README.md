@@ -53,11 +53,28 @@ Cada empresa tem sua própria conexão. Não é necessário vincular cada empres
 4. Configure `fonte.armazenamento` de cada empresa, como em [`config/portal.example.json`](config/portal.example.json), e defina as credenciais separadas no ambiente.
 5. Inicie o portal. Antes de gerar um orçamento e antes de confirmar uma consulta, ele verifica a conexão, as tabelas, a identidade da instalação e as permissões.
 
-O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL` e `PORTAL_VERSOES`. O usuário `PORTAL_RW` pode inserir resultados e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
+O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
 
-Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
+Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. `PORTAL_CONSUMO_DETALHADO` guarda uma linha por consulta, tipo e fornecedor, e linhas separadas para os estornos. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
 
-Antes da gravação, o portal mantém uma cópia criptografada na fila persistente `fila_acesys`, no banco do próprio portal. A fila sobrevive a reinicializações e é verificada a cada 15 segundos. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, a cópia local do resultado é removida. Sem armazenamento configurado, as novas consultas ficam desativadas.
+Antes da gravação, o portal mantém uma cópia criptografada na fila persistente `fila_acesys`, no banco do próprio portal. A fila sobrevive a reinicializações e é verificada a cada 15 segundos. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, o conteúdo da fila é apagado e a consulta local é reduzida aos dados de controle. Sem armazenamento configurado, as novas consultas ficam desativadas.
+
+Ao iniciar, o portal transfere automaticamente para essa fila o consumo detalhado que versões anteriores desta integração mantinham em `consumo_acesys`, soma esses registros aos totais agregados e apaga as linhas anteriores, tudo na mesma transação. Reiniciar o portal não repete a soma. Se a versão anterior desta integração já tiver criado as tabelas no Firebird, siga a seção de atualização no final do script SQL antes de iniciar esta versão.
+
+#### Dados que permanecem no portal
+
+| Tabela | Conteúdo |
+| --- | --- |
+| `fila_acesys`, `consultas_armazenamento` | Fila temporária com resultados, histórico e consumo detalhado até a confirmação do Acesys. Os identificadores e o estado das gravações concluídas permanecem, com o conteúdo vazio, para evitar gravações repetidas. |
+| `consumo_agregado`, `meses_acesys` | Totais mensais por empresa, tipo de consulta, versão da configuração e fornecedor, incluindo franquias, reutilizações, falhas, estornos, valores e custos, além do número de revisão. |
+| `consultas`, `orcamentos`, `resultados_acesys` | Identificadores, chaves de idempotência, empresa, usuário, cadastro para controle de acesso, datas, situação, valores cobrados por tipo, franquias, situação do estorno e referências aos dados no Acesys. Esses registros permitem repetir requisições sem cobrar novamente, aplicar limites e fazer estornos. O orçamento local fica vazio após a gravação. |
+| `lancamentos`, `empresas`, `financeiro_registros`, `cobrancas`, `pagamentos` | Saldos, reservas, lançamentos da carteira, pagamentos e estornos dos clientes finais, administrados pela Acesys no portal. |
+| `faturamento_acesys`, `cobrancas_acesys`, `eventos_globais`, `eventos` | Resumos mensais agregados enviados ao ERP AHR, cobranças recebidas do ERP e identificadores dos eventos já processados. |
+| `cache` | Referências temporárias aos resultados no Acesys, com data e fornecedor, para reutilização. Expiram em 24 horas ou, para `receita_cnpj_base`, em 7 dias. |
+
+Consultas em andamento e orçamentos ainda não utilizados mantêm temporariamente os dados necessários à execução. As tentativas dos fornecedores ficam em `tentativas_fornecedor` durante a consulta e são enviadas ao histórico no Acesys quando ela termina. O portal também mantém usuários, sessões, configurações, documentos avulsos temporários e auditoria. O modo de demonstração usa tabelas `demo_acesys_*` para simular o banco do Acesys.
+
+Para estornar uma consulta, o portal lê o consumo detalhado no Acesys ou na fila pendente. Se não conseguir ler os dados, ou se o total divergir do valor cobrado, o estorno não é realizado.
 
 O mapeamento exige:
 
@@ -248,7 +265,7 @@ node src/server.mjs retencao
 
 Pare o servidor SQLite antes de executar comandos de manutenção. No PostgreSQL, os comandos de manutenção podem ser executados com o servidor ativo.
 
-Após 90 dias, o portal exclui os dados pessoais das consultas em seu próprio banco e mantém os valores necessários ao faturamento e as referências aos dados no Acesys. Consultas com gravação pendente aguardam a conclusão do envio. Essa limpeza não apaga dados do Acesys, e o portal continua carregando de lá os resultados antigos quando o usuário abre a consulta. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
+Nas consultas da integração atual, o portal exclui os dados pessoais da consulta em seu próprio banco assim que o Acesys confirma a gravação. Nas consultas da integração anterior, isso ocorre após 90 dias. O portal mantém os valores necessários ao faturamento e as referências aos dados no Acesys. Consultas com gravação pendente aguardam a conclusão do envio. Essa limpeza não apaga dados do Acesys, e o portal continua carregando de lá os resultados antigos quando o usuário abre a consulta. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
 
 ### Backup e PostgreSQL
 
