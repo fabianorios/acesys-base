@@ -155,7 +155,7 @@ td small { display: block; color: var(--muted); margin-top: 3px; }
   .login-intro > .small { display: none; }
   .login-main { padding: 28px 20px; align-items: flex-start; }
   .shell { display: block; }
-  .sidebar { position: static; height: auto; padding: 16px 16px 10px; }
+  .sidebar { position: static; height: auto; min-height: 0; padding: 16px 16px 10px; }
   .sidebar .brand { padding: 0; margin-bottom: 14px; }
   .nav { flex-direction: row; gap: 4px; overflow-x: auto; }
   .nav button { padding: 9px 10px; font-size: 13px; white-space: nowrap; }
