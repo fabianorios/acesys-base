@@ -473,7 +473,13 @@ export function createBilling(ctx) {
       destination = 'exclusao_fechamento';
     } else {
       const closing = getCharge(cid, c.fechamento_id);
-      if (closing.status === 'paga') {
+      if (closing.status === 'paga' && local && currentConfig(cid)?.contrato === 2) {
+        const paid = Math.min(amount, c.pago_legado_centavos ?? 0);
+        const a = adjustments(cid);
+        setAdjustments(cid, { divida: a.divida, credito: a.credito + amount - paid });
+        creditPrepaid(cid, paid);
+        destination = 'proximo_fechamento';
+      } else if (closing.status === 'paga') {
         creditPrepaid(cid, amount);
       } else {
         const paid = Math.min(amount, c.pago_legado_centavos ?? 0);

@@ -120,7 +120,7 @@ function chargesView() {
   }
 
   html += `<section class="card"><div class="card-head"><div><h2>Cobranças</h2>
-    <p class="muted small">Recargas, fechamentos mensais e mensalidades.</p></div>
+    <p class="muted small">${state.me.contrato === 2 ? 'Fechamentos mensais e cobranças anteriores.' : 'Recargas, fechamentos mensais e mensalidades.'}</p></div>
     <button class="btn secondary small-btn" data-g="atualizar-faturamento" ${dis()}>Atualizar</button></div>`;
   if (f.divida_estorno_centavos) html += `<p class="alert">Dívida de estorno: ${money(f.divida_estorno_centavos)}.</p>`;
   if (f.credito_proximo_fechamento_centavos) html += `<p class="alert info">Crédito para o próximo fechamento: ${money(f.credito_proximo_fechamento_centavos)}.</p>`;

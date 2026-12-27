@@ -39,8 +39,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "receita_cnpj",
@@ -63,8 +65,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "receita_cpf",
@@ -87,8 +91,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "sintegra",
@@ -111,8 +117,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "serasa",
@@ -135,8 +143,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "protestos",
@@ -159,8 +169,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "spc",
@@ -183,8 +195,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "boa_vista",
@@ -197,7 +211,8 @@
       "participacao_acesys_percentual": 15,
       "franquia_mensal": 0,
       "limite_mensal_centavos": null,
-      "fiscal": null
+      "fiscal": null,
+      "custo_alternativo_centavos": null
     },
     {
       "produto": "quod",
@@ -220,8 +235,10 @@
         "ibs_percentual": 0.1,
         "credito_acesys_estimado_centavos": null,
         "credito_cliente_final_estimado_centavos": null,
-        "credito_estimado": true
-      }
+        "credito_estimado": true,
+        "cbs_efetivo": false
+      },
+      "custo_alternativo_centavos": null
     }
   ],
   "faturamento": {
@@ -230,5 +247,15 @@
     "meio": "pix",
     "dia_vencimento": 10,
     "mensalidade_centavos": 0
-  }
+  },
+  "vigencias_fiscais": [
+    {
+      "inicio": "2026-01-01",
+      "regime_ahr": null,
+      "regime_acesys": null,
+      "cbs_efetivo": false,
+      "cbs_percentual": 10.4,
+      "ibs_percentual": 0.1
+    }
+  ]
 }

@@ -73,8 +73,9 @@
         }
       },
       "cobranca_local": {
-        "modalidade": "pre_pago",
-        "meio": "pix"
+        "modalidade": "pos_pago",
+        "meio": "pix",
+        "dia_vencimento": 10
       }
     }
   ]

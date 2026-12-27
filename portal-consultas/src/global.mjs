@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { PRODUCTS } from './providers.mjs';
 import { fail, isMoney, isObject, sha256, sign } from './util.mjs';
-import { addMonths, localMonth, monthRange, validDay, validMonth } from './time.mjs';
+import { addMonths, localDay, localMonth, monthRange, validDay, validMonth } from './time.mjs';
+
+const regimes = ['lucro_presumido', 'lucro_real', 'simples_iii', 'simples_v', 'simples_iii_hibrido', 'simples_v_hibrido'];
+const unified = (r) => r === 'simples_iii' || r === 'simples_v';
+const regular = (r) => ['lucro_presumido', 'lucro_real', 'simples_iii_hibrido', 'simples_v_hibrido'].includes(r);
 
 const validString = (v, max = 200) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 const productCode = (v) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,49}$/.test(v);
@@ -38,7 +42,7 @@ export function validateGlobal(e) {
   keys(e, [
     'evento_id', 'tipo', 'contrato', 'versao', 'vigente_desde', 'ativo', 'erp_cliente_id',
     'pagador', 'permitir_nao_cadastrados', 'limite_mensal_centavos',
-    'limite_diario_centavos', 'alerta_saldo_centavos', 'produtos', 'faturamento',
+    'limite_diario_centavos', 'alerta_saldo_centavos', 'produtos', 'faturamento', 'vigencias_fiscais',
   ], 'Configuração global');
   check(e.tipo === 'global.configuracao_alterada' && e.contrato === 2);
   check(validString(e.evento_id, 120) && validString(e.erp_cliente_id, 120));
@@ -54,7 +58,7 @@ export function validateGlobal(e) {
   const produtos = e.produtos.map((p) => {
     keys(p, [
       'produto', 'nome', 'ativo', 'fornecedor', 'fornecedor_alternativo',
-      'custo_centavos', 'preco_centavos', 'participacao_acesys_percentual',
+      'custo_centavos', 'custo_alternativo_centavos', 'preco_centavos', 'participacao_acesys_percentual',
       'valor_acesys_centavos', 'valor_ahr_centavos', 'franquia_mensal',
       'limite_mensal_centavos', 'fiscal',
     ], 'Produto');
@@ -65,6 +69,8 @@ export function validateGlobal(e) {
     check(p.franquia_mensal == null || (Number.isSafeInteger(p.franquia_mensal) && p.franquia_mensal >= 0 && p.franquia_mensal <= 1_000_000_000),
       'Franquia inválida.');
     check(p.fiscal == null || isObject(p.fiscal), 'Dados fiscais inválidos.');
+    check(p.custo_alternativo_centavos == null || cost(p.custo_alternativo_centavos), 'Custo do fornecedor alternativo inválido.');
+    check(!['__proto__', 'constructor', 'prototype'].includes(p.produto), 'Produto inválido.');
     if (p.fornecedor_alternativo != null) {
       check(providerCode(p.fornecedor_alternativo) && p.fornecedor_alternativo !== p.fornecedor,
         'Fornecedor alternativo inválido.');
@@ -80,6 +86,24 @@ export function validateGlobal(e) {
     }
     return { ...p };
   });
+  if (e.vigencias_fiscais !== undefined) {
+    check(Array.isArray(e.vigencias_fiscais) && e.vigencias_fiscais.length <= 500, 'Vigências fiscais inválidas.');
+    let previous = null;
+    for (const v of e.vigencias_fiscais) {
+      keys(v, ['inicio', 'regime_ahr', 'regime_acesys', 'cbs_efetivo', 'cbs_percentual', 'ibs_percentual'], 'Vigência fiscal');
+      check(typeof v.inicio === 'string' && validDay(v.inicio) && (previous === null || v.inicio > previous),
+        'As vigências fiscais devem ter datas válidas, únicas e em ordem crescente.');
+      previous = v.inicio;
+      for (const k of ['regime_ahr', 'regime_acesys']) {
+        check(v[k] === null || regimes.includes(v[k]), `Vigência fiscal: ${k} inválido.`);
+      }
+      check(typeof v.cbs_efetivo === 'boolean', 'Vigência fiscal: cbs_efetivo inválido.');
+      for (const k of ['cbs_percentual', 'ibs_percentual']) {
+        check(typeof v[k] === 'number' && Number.isFinite(v[k]) && v[k] >= 0 && v[k] <= 100,
+          `Vigência fiscal: ${k} inválido.`);
+      }
+    }
+  }
   const b = e.faturamento;
   keys(b, ['modalidade', 'periodicidade', 'meio', 'dia_vencimento', 'mensalidade_centavos'], 'Faturamento');
   check(b.modalidade === 'pos_pago' && (b.periodicidade ?? 'mensal') === 'mensal' && ['pix', 'boleto'].includes(b.meio),
@@ -94,8 +118,88 @@ export function validateLocalBilling(b, companyId) {
   keys(b, ['modalidade', 'meio', 'limite_credito_centavos', 'dia_vencimento'], `Cobrança local de ${companyId}`);
   check(['pre_pago', 'pos_pago'].includes(b.modalidade), 'Modalidade de cobrança local inválida.');
   check(b.meio === undefined || ['pix', 'boleto'].includes(b.meio), 'Meio de cobrança local inválido.');
-  if (b.modalidade === 'pos_pago') check(isMoney(b.limite_credito_centavos), 'O pós-pago local exige limite de crédito.');
+  check(b.limite_credito_centavos == null || isMoney(b.limite_credito_centavos), 'Limite de crédito local inválido.');
   check(b.dia_vencimento === undefined || (Number.isInteger(b.dia_vencimento) && b.dia_vencimento >= 1 && b.dia_vencimento <= 31));
+}
+
+export function fiscalPeriod(g, instant) {
+  const day = localDay(instant);
+  let selected = null;
+  for (const p of g?.vigencias_fiscais ?? []) {
+    if (p.inicio <= day && (!selected || p.inicio > selected.inicio)) selected = p;
+  }
+  return selected;
+}
+
+// The ERP sends product fiscal data for the start of the configuration version.
+// Later periods change taxation without creating a new price version.
+export function fiscalFor(g, p, instant) {
+  const original = p.fiscal;
+  const current = fiscalPeriod(g, instant);
+  if (!original || !current) return original ? structuredClone(original) : null;
+  const initial = fiscalPeriod(g, g.vigente_desde);
+  const result = {
+    ...structuredClone(original),
+    vigencia_inicio: current.inicio,
+    regime_ahr: current.regime_ahr,
+    regime_acesys: current.regime_acesys,
+    cbs_efetivo: current.cbs_efetivo,
+  };
+  if (initial && initial.inicio === current.inicio) return result;
+
+  let reduction = 1;
+  for (const k of ['cbs_percentual', 'ibs_percentual']) {
+    if (initial && initial[k] > 0 && typeof original[k] === 'number') {
+      reduction = Math.max(0, Math.min(1, original[k] / initial[k]));
+      break;
+    }
+  }
+  result.cbs_percentual = Number((current.cbs_percentual * reduction).toFixed(4));
+  result.ibs_percentual = Number((current.ibs_percentual * reduction).toFixed(4));
+
+  const price = p.preco_centavos;
+  const ahr = typeof price === 'number' && typeof p.participacao_acesys_percentual === 'number'
+    ? price * (1 - p.participacao_acesys_percentual / 100) : null;
+  const oldRate = ((original.cbs_percentual ?? 0) + (original.ibs_percentual ?? 0)) / 100;
+  const newRate = (result.cbs_percentual + result.ibs_percentual) / 100;
+  const factor = (value, credit, rate) => {
+    if (typeof value !== 'number' || value <= 0 || typeof credit !== 'number' ||
+        credit <= 0 || credit >= value || rate <= 0) return null;
+    return Math.max(0, Math.min(1, (credit / (value - credit)) / rate));
+  };
+  const endFactor = initial && regular(initial.regime_acesys)
+    ? factor(price, original.credito_cliente_final_estimado_centavos, oldRate) : null;
+  const ahrFactor = factor(ahr, original.credito_acesys_estimado_centavos, oldRate);
+  const estimate = (value, known) => {
+    if (typeof value !== 'number') return null;
+    if (newRate === 0) return 0;
+    // Without a previous credit, the ISS factor is unknown to the portal.
+    if (known === null) return null;
+    const t = newRate * known;
+    return value * t / (1 + t);
+  };
+
+  if (!current.cbs_efetivo || !current.regime_acesys) {
+    result.credito_cliente_final_estimado_centavos = typeof price === 'number' ? 0 : null;
+  } else if (regular(current.regime_acesys)) {
+    const v = estimate(price, endFactor ?? ahrFactor);
+    result.credito_cliente_final_estimado_centavos = v === null ? null : Math.round(v * 100) / 100;
+  } else if (initial && initial.cbs_efetivo && initial.regime_acesys === current.regime_acesys) {
+    result.credito_cliente_final_estimado_centavos = original.credito_cliente_final_estimado_centavos ?? null;
+  } else {
+    // The ERP does not send the simplified-regime credit percentages.
+    result.credito_cliente_final_estimado_centavos = null;
+  }
+
+  if (!current.regime_ahr) {
+    result.credito_acesys_estimado_centavos = null;
+  } else if (!current.cbs_efetivo || !regular(current.regime_acesys) || unified(current.regime_ahr)) {
+    result.credito_acesys_estimado_centavos = typeof price === 'number' ? 0 : null;
+  } else {
+    const v = estimate(ahr, ahrFactor ?? endFactor);
+    result.credito_acesys_estimado_centavos = v === null ? null : Math.round(v);
+  }
+  return result;
 }
 
 export function demoGlobal() {
@@ -222,7 +326,7 @@ export function createGlobal(ctx) {
     return { status: config.vigente_desde > now() ? 'agendado' : 'aplicado', versao: config.versao };
   }
 
-  function effective(cid, g = at()) {
+  function effective(cid, g = at(), instant = now()) {
     if (!g) return null;
     const company = companies.get(cid);
     const legacyRow = one(
@@ -230,23 +334,31 @@ export function createGlobal(ctx) {
       cid, now(),
     );
     const legacy = legacyRow ? JSON.parse(legacyRow.dados) : null;
-    // Only the end customer's wallet modality is local; service settings always come from the global configuration.
-    const local = company?.cobranca_local ?? (legacy ? {
-      modalidade: legacy.faturamento.modalidade,
-      meio: legacy.faturamento.meio,
-      ...(legacy.faturamento.limite_credito_centavos != null ? { limite_credito_centavos: legacy.faturamento.limite_credito_centavos } : {}),
-    } : { modalidade: 'pre_pago', meio: 'pix' });
+    // Every end customer is billed monthly by Acesys in the global model.
+    // Previous prepaid settings remain stored for history and no longer control new consultations.
+    const local = company?.cobranca_local ?? legacy?.faturamento ?? {};
+    // Only an explicit local credit limit adds to the global spending limits.
+    const configuredLocal = company?.cobranca_local;
+    const creditLimit = configuredLocal?.modalidade === 'pos_pago' && configuredLocal.limite_credito_centavos != null
+      ? configuredLocal.limite_credito_centavos : null;
+    const period = fiscalPeriod(g, instant);
 
-    const produtos = g.produtos.filter((p) => productComplete(p) && ctx.supports(p)).map((p) => ({
-      produto: p.produto,
-      preco_centavos: p.preco_centavos,
-      fornecedor: p.fornecedor,
-      fornecedor_alternativo: p.fornecedor_alternativo ?? null,
-      custo_centavos: p.custo_centavos,
-      participacao_acesys_percentual: p.participacao_acesys_percentual,
-      limite_mensal_centavos: p.limite_mensal_centavos ?? null,
-      credito_estimado_centavos: p.fiscal?.credito_cliente_final_estimado_centavos ?? null,
-    }));
+    const produtos = g.produtos.filter((p) => productComplete(p) && ctx.supports(p)).map((p) => {
+      const fiscal = fiscalFor(g, p, instant);
+      return {
+        produto: p.produto,
+        ...(p.nome ? { nome: p.nome } : {}),
+        preco_centavos: p.preco_centavos,
+        fornecedor: p.fornecedor,
+        fornecedor_alternativo: p.fornecedor_alternativo ?? null,
+        custo_centavos: p.custo_centavos,
+        ...(Object.hasOwn(p, 'custo_alternativo_centavos') ? { custo_alternativo_centavos: p.custo_alternativo_centavos } : {}),
+        participacao_acesys_percentual: p.participacao_acesys_percentual,
+        limite_mensal_centavos: p.limite_mensal_centavos ?? null,
+        credito_estimado_centavos: fiscal?.credito_cliente_final_estimado_centavos ?? null,
+        ...(fiscal ? { fiscal } : {}),
+      };
+    });
     return {
       contrato: 2,
       versao: g.versao,
@@ -261,10 +373,12 @@ export function createGlobal(ctx) {
         p.produto, g.produtos.find((x) => x.produto === p.produto)?.franquia_mensal ?? 0,
       ]).filter(([, n]) => n > 0)),
       mensalidade_centavos: 0,
+      ...(period ? { vigencia_fiscal: { ...period } } : {}),
       faturamento: {
-        modalidade: local.modalidade,
+        modalidade: 'pos_pago',
+        periodicidade: 'mensal',
         meio: local.meio ?? 'pix',
-        ...(local.modalidade === 'pos_pago' ? { limite_credito_centavos: local.limite_credito_centavos } : {}),
+        limite_credito_centavos: creditLimit,
         dia_vencimento: local.dia_vencimento ?? 10,
       },
     };
@@ -615,7 +729,14 @@ export function createGlobal(ctx) {
       }
 
       let response;
-      if (e.tipo === 'global.configuracao_alterada') response = save(e);
+      if (e.tipo === 'global.configuracao_alterada') {
+        response = save(e);
+        const unavailable = e.produtos.filter((p) => p.ativo && !ctx.supports(p)).map((p) => ({
+          produto: p.produto,
+          motivo: 'SEM_INTEGRACAO_COMPATIVEL',
+        }));
+        if (unavailable.length) response = { ...response, produtos_indisponiveis: unavailable };
+      }
       else {
         response = financial(e);
       }

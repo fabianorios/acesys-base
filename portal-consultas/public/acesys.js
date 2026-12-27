@@ -68,8 +68,9 @@ function acesysView() {
     <tbody>${g.produtos.map((x) => `<tr><td>${esc(x.nome)}</td>
       <td><span class="badge ${x.ativo ? 'green' : ''}">${x.ativo ? 'Ativa' : 'Desativada'}</span>${!x.suportado && x.fornecedor ? '<small>Fornecedor ou serviço não suportado pelo portal</small>' : ''}</td>
       <td>${esc(providerLabel(x.fornecedor))}${x.fornecedor_alternativo ? `<small>Alternativo: ${esc(providerLabel(x.fornecedor_alternativo))}</small>` : ''}</td>
-      <td class="nowrap">${costMoney(x.custo_centavos)}</td><td class="nowrap">${x.preco_centavos == null ? '—' : money(x.preco_centavos)}</td>
-      <td>${x.participacao_acesys_percentual == null ? '—' : `${esc(x.participacao_acesys_percentual)}%`}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      <td class="nowrap">${costMoney(x.custo_centavos)}${x.fornecedor_alternativo && x.custo_alternativo_centavos != null ? `<small>Alternativo: ${costMoney(x.custo_alternativo_centavos)}</small>` : ''}</td><td class="nowrap">${x.preco_centavos == null ? '—' : money(x.preco_centavos)}</td>
+      <td>${x.participacao_acesys_percentual == null ? '—' : `${esc(x.participacao_acesys_percentual)}%`}${x.fiscal && g.vigencia_fiscal ? `<small>CBS ${esc(x.fiscal.cbs_percentual)}% · IBS ${esc(x.fiscal.ibs_percentual)}%</small>` : ''}</td></tr>`).join('')}</tbody></table></div>
+    ${g.vigencia_fiscal ? `<p class="muted small section-space">Vigência fiscal desde ${esc(date(g.vigencia_fiscal.inicio))}. ${g.vigencia_fiscal.cbs_efetivo ? 'CBS e IBS efetivamente cobrados.' : 'CBS e IBS informativos neste período.'}</p>` : ''}` : ''}
     ${p.agendadas.map((a) => `<p class="muted small">Versão ${esc(a.versao)} agendada para ${esc(date(a.vigente_desde))}.</p>`).join('')}
     ${state.me.integracao_erp ? `<div class="actions section-space"><button class="btn secondary" data-acesys="sincronizar" ${dis()}>Atualizar configuração do ERP AHR</button></div>` : ''}
   </section>`;

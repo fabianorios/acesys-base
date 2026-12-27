@@ -335,22 +335,40 @@ test('fechamento mensal agrega empresas, reenvia falhas e registra somente a fat
   assert.equal((await f.erp({ ...paid, evento_id: randomUUID(), erp_cliente_id: 'outro' })).status, 403);
 });
 
-test('Acesys administra recargas dos clientes finais sem enviar dados ao ERP', async (t) => {
+test('Acesys administra cobranças mensais dos clientes finais sem enviar dados individuais ao ERP', async (t) => {
   const f = await fixture(t);
   await f.erp(configuration(f));
   const a = await f.login('alfa');
   const admin = await f.login('admin');
   const topup = await a('/carteira/recargas', { valor_centavos: 3000 }, { 'Idempotency-Key': randomUUID() });
-  assert.equal(topup.status, 201, JSON.stringify(topup.data));
-  assert.equal(topup.data.local, true);
+  assert.equal(topup.status, 409, JSON.stringify(topup.data));
+  assert.equal(topup.data.erro.codigo, 'MODALIDADE_INVALIDA');
+  const c = await consult(f, a, ['serasa']);
+  assert.equal(c.modalidade, 'pos_pago');
   assert.equal(f.sent.length, 0);
   assert.equal((await a('/faturamento/resumo', { mes: localMonth(f.now()) })).status, 410);
 
-  const payment = { empresa_id: 'alfa', referencia: topup.data.id, pagamento_id: 'recebimento-1' };
-  assert.equal((await a('/acesys/pagamentos', payment)).status, 403);
-  assert.equal((await admin('/acesys/pagamentos', payment)).status, 200);
-  assert.equal((await admin('/acesys/pagamentos', payment)).data.status, 'duplicado');
-  assert.equal((await a('/carteira')).data.saldo_pre_pago_centavos, 23000);
+  f.setTime(monthRange(addMonths(localMonth(f.now()), 1))[0]);
+  const nextAdmin = await f.login('admin');
+  const nextA = await f.login('alfa');
+  const overview = (await nextA('/faturamento')).data;
+  let charge = overview.cobrancas[0];
+  if (!charge) {
+    assert.equal(overview.periodos_pendentes.length, 1, JSON.stringify(overview));
+    const closed = await nextA('/faturamento/fechamentos', { periodo: overview.periodos_pendentes[0].periodo });
+    assert.equal(closed.status, 200, JSON.stringify(closed.data));
+    charge = closed.data.fechamento;
+  }
+  assert.equal(charge.valor_centavos, 1382);
+  assert.equal(charge.modalidade, 'pos_pago');
+
+  const payment = { empresa_id: 'alfa', referencia: charge.id, pagamento_id: 'recebimento-1' };
+  assert.equal((await nextA('/acesys/pagamentos', payment)).status, 403);
+  assert.equal((await nextAdmin('/acesys/pagamentos', payment)).status, 200);
+  assert.equal((await nextAdmin('/acesys/pagamentos', payment)).data.status, 'duplicado');
+  const wallet = (await nextA('/carteira')).data;
+  assert.equal(wallet.saldo_pre_pago_centavos, 20000);
+  assert.equal(wallet.pospago_usado_centavos, 0);
 });
 
 test('portal mantém consumo agregado e estorna uma única vez com dados do Acesys', async (t) => {

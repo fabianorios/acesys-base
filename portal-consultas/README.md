@@ -143,6 +143,31 @@ O portal usa a versão 2 do contrato de integração. O ERP AHR envia `global.co
 - O portal também consulta a configuração a cada minuto. Se o ERP estiver indisponível, continua usando a última configuração válida.
 - Limites e franquias globais são aplicados separadamente a cada cliente final.
 - Eventos repetidos não são aplicados novamente. Configurações antigas por cliente são ignoradas.
+- `vigencias_fiscais` define a tributação por data. O portal usa a última vigência cujo `inicio` seja menor ou igual à data da consulta, no horário de Brasília, preservando a redução de CBS e IBS de cada serviço. Os dados fiscais ficam registrados no orçamento e na consulta armazenados no Acesys. Consultas confirmadas mantêm os dados originais. Quando a vigência muda, o portal atualiza as estimativas de crédito; se faltarem dados para estimar um crédito, o valor fica `null`. O ERP AHR calcula os tributos definitivos no fechamento.
+
+### Novos tipos de serviço criados no ERP AHR
+
+O ERP AHR pode criar serviços com códigos no formato `^[a-z][a-z0-9_]{0,49}$`. Criar ou ativar um código novo no ERP não cria uma integração no portal. Antes de ativar o serviço no ERP, configure uma integração compatível no arquivo indicado por `PORTAL_PROVIDERS_CONFIG` e reinicie o portal.
+
+Há duas formas:
+
+1. **Reutilizar uma consulta existente.** Informe em `novos_produtos` qual serviço existente será usado como `base`:
+
+   ```json
+   {
+     "novos_produtos": {
+       "serasa_adicional": { "base": "serasa", "descricao": "Consulta adicional ao Serasa" }
+     }
+   }
+   ```
+
+2. **Configurar uma API HTTP.** Adicione o novo código em `fornecedores.<fornecedor>.consultas`, seguindo o mapeamento da seção [Fornecedores reais](#fornecedores-reais).
+
+Depois, use exatamente o mesmo código no ERP AHR e escolha um fornecedor que atenda esse serviço. Se houver fornecedor alternativo, ele também precisa atender o serviço. O portal mostra o nome recebido do ERP e registra o consumo sob o novo código.
+
+Sem integração compatível, o portal salva a configuração, mantém esse serviço indisponível e não cobra por ele. O painel **Administração Acesys** identifica o serviço como não suportado. A resposta do portal ao ERP inclui `produtos_indisponiveis`, com o código e o motivo `SEM_INTEGRACAO_COMPATIVEL`. A versão atual do ERP AHR ainda não exibe esse campo; por isso, a equipe deve conferir o painel do portal antes de ativar novos serviços no ERP.
+
+Por padrão, novos serviços são tratados como consultas de crédito e ficam restritos aos perfis `completo` e `administrador`. Para liberar um serviço cadastral ao perfil `cadastral`, defina `"credito": false` em `novos_produtos`. Um serviço baseado em uma consulta cadastral existente herda essa permissão. Se o ERP classificar o novo serviço como crédito, ele continua restrito. Os campos opcionais `nome`, `descricao` e `tipo` (`cpf` ou `cnpj`) também podem ser definidos em `novos_produtos`.
 
 ## Faturamento
 
@@ -158,13 +183,15 @@ O ERP informa cobranças, pagamentos, cancelamentos, estornos e NFS-e da fatura 
 
 ### Cobrança dos clientes finais pela Acesys
 
-A Acesys administra as recargas e as cobranças dos clientes finais no próprio portal. Por padrão, cada empresa usa pré-pago. Empresas existentes preservam a modalidade anterior. Para definir a modalidade, use `cobranca_local` na empresa:
+A Acesys cobra mensalmente todos os clientes finais no modelo pós-pago. Isso vale para empresas novas e existentes, inclusive as que antes usavam pré-pago. O cliente não precisa de saldo, e o portal não oferece novas recargas nesse modelo. As consultas continuam sujeitas aos limites globais diários, mensais e por serviço, além dos limites de cada usuário.
+
+Opcionalmente, `cobranca_local` define o meio de pagamento, o vencimento e um limite de crédito adicional:
 
 ```json
 "cobranca_local": { "modalidade": "pos_pago", "meio": "boleto", "limite_credito_centavos": 50000, "dia_vencimento": 10 }
 ```
 
-Para pré-pago, use `{"modalidade": "pre_pago", "meio": "pix"}`. `PORTAL_ACESYS_INSTRUCOES_PAGAMENTO` define as instruções de pagamento exibidas ao cliente.
+Sem `limite_credito_centavos`, valem somente os limites globais e os limites dos usuários. Configurações anteriores com `"modalidade": "pre_pago"` continuam sendo aceitas, mas as novas consultas usam pós-pago. Saldos, lançamentos, recargas e consultas anteriores são preservados. O estorno de uma consulta pré-paga antiga devolve o valor ao saldo pré-pago anterior; a Acesys deve acertar esse saldo com o cliente. O estorno de uma consulta pós-paga já paga gera crédito para o próximo fechamento. `PORTAL_ACESYS_INSTRUCOES_PAGAMENTO` define as instruções de pagamento exibidas ao cliente.
 
 Defina `PORTAL_ACESYS_OPERADORES` com os e-mails, separados por vírgula, dos usuários da equipe Acesys. Esses usuários veem **Administração Acesys**, onde podem acompanhar o faturamento, confirmar pagamentos recebidos e estornar consultas. O perfil `administrador` de uma empresa cliente não concede esse acesso.
 
@@ -184,7 +211,7 @@ Ao atualizar uma instalação anterior, instale as tabelas no Firebird e configu
 | Perfil | Permissões |
 | --- | --- |
 | `administrador` | Todas as consultas, faturamento, convites, gerenciamento de usuários e auditoria da própria empresa |
-| `completo` | Consultas cadastrais e de crédito, recargas e faturamento |
+| `completo` | Consultas cadastrais e de crédito e faturamento |
 | `cadastral` | Somente consultas cadastrais, sem dados financeiros da empresa |
 
 O administrador cria convites válidos por 7 dias e de uso único. O portal gera um link para o administrador enviar à pessoa convidada; não há envio automático de e-mail. É possível definir limites diários e mensais por usuário e restringir um usuário não administrador a um único cadastro. Usuários restritos veem somente as próprias consultas e não acessam o faturamento.
@@ -210,7 +237,7 @@ export PORTAL_PROVIDERS=minhareceita,opencnpj,bigdatacorp,getbyte,directdata,api
 
 As APIs contratadas diretamente com Serasa, SPC Brasil, Boa Vista e Quod dependem da documentação entregue pelo fornecedor a cada contratante. Para essas integrações, use o mapeamento configurável descrito abaixo.
 
-Cada tentativa registra fornecedor, situação, duração e custo. O fornecedor principal e seu custo vêm da configuração global do ERP AHR. O custo global prevalece sobre os custos locais. Para o fornecedor alternativo, informe o custo contratado em `PORTAL_PROVIDER_COSTS`, por exemplo:
+Cada tentativa registra fornecedor, situação, duração e custo. O fornecedor principal e seu custo vêm da configuração global do ERP AHR. O custo do fornecedor alternativo vem de `custo_alternativo_centavos`. Esses custos globais prevalecem sobre os custos locais. Se o ERP enviar `custo_alternativo_centavos: null`, o portal não usa o alternativo. Somente configurações anteriores, sem esse campo, usam o custo contratado em `PORTAL_PROVIDER_COSTS`, por exemplo:
 
 ```bash
 export PORTAL_PROVIDER_COSTS='{"getbyte":{"serasa":790,"boa_vista":490}}'
@@ -218,7 +245,7 @@ export PORTAL_PROVIDER_COSTS='{"getbyte":{"serasa":790,"boa_vista":490}}'
 
 Um fornecedor sem custo conhecido não é utilizado. Esse é o caso inicial da Boa Vista pela getByte.
 
-O portal tenta no máximo dois fornecedores para o mesmo produto. A alternativa só é usada quando há comprovação de que a primeira chamada não foi processada: falha ao estabelecer a conexão ou resposta HTTP 401, 402, 403 ou 429. Por padrão, a alternativa não pode custar mais que o primeiro fornecedor; `limite_custo_centavos` permite definir outro limite. Depois de três falhas consecutivas, o fornecedor fica suspenso por um minuto.
+O portal tenta no máximo dois fornecedores para o mesmo produto. A alternativa só é usada quando há comprovação de que a primeira chamada não foi processada: falha ao estabelecer a conexão ou resposta HTTP 401, 402, 403 ou 429. Quando o ERP informa o custo alternativo, o portal permite usar a alternativa por esse custo. Nas configurações anteriores, a alternativa não pode custar mais que o primeiro fornecedor. Em ambos os casos, `limite_custo_centavos` local define um limite explícito. Depois de três falhas consecutivas, o fornecedor fica suspenso por um minuto.
 
 Tempo esgotado, erro 5xx ou resposta inválida deixam o bloco **em verificação**. O cliente não é cobrado por esse bloco, e o portal não repete a chamada automaticamente. O custo estimado do fornecedor permanece registrado para conferência.
 

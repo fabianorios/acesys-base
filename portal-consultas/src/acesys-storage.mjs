@@ -823,6 +823,7 @@ export function createStorage(ctx) {
       itens: Object.fromEntries(Object.entries(c.itens).map(([p, i]) => [p, {
         produto: p, status: i.status, preco_centavos: i.preco_centavos,
         cobrado_centavos: i.cobrado_centavos ?? 0,
+        ...(i.acesso_restrito !== undefined ? { acesso_restrito: i.acesso_restrito } : {}),
         ...(i.cache ? { cache: true } : {}),
         ...(i.incluido_no_serasa ? { incluido_no_serasa: true } : {}),
         ...(i.franquia ? { franquia: true, franquia_utilizada: Boolean(i.franquia_utilizada) } : {}),
