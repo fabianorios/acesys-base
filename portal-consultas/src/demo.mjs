@@ -47,6 +47,7 @@ export function demoCompanies() {
     },
     {
       id: 'beta', nome: 'Comércio Beta', erp_cliente_id: '1c9f7d2b-4e5e-4b3c-9d8e-0f1a2b3c4d5e',
+      cobranca_local: { modalidade: 'pos_pago', meio: 'boleto', limite_credito_centavos: 50000, dia_vencimento: 10 },
       fonte: { tipo: 'demo', registros: data.beta },
     },
   ];

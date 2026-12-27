@@ -24,10 +24,20 @@ function date(v) {
     timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short',
   }).format(d);
 }
-const names = {
+const builtinNames = {
   receita_cnpj_base: 'CNPJ — base periódica', receita_cnpj: 'CNPJ — situação atual',
   receita_cpf: 'CPF — situação cadastral', sintegra: 'Sintegra', serasa: 'Serasa', protestos: 'Protestos', spc: 'SPC Brasil', boa_vista: 'Boa Vista', quod: 'Quod',
 };
+const names = new Proxy(builtinNames, {
+  get(target, key) {
+    if (typeof key !== 'string') return Reflect.get(target, key);
+    if (Object.hasOwn(target, key)) return target[key];
+    if (key in Object.prototype) return Reflect.get(target, key);
+    const historical = state.me?.nomes_produtos;
+    return state.me?.produtos?.find((p) => p.id === key)?.nome ||
+      (historical && Object.hasOwn(historical, key) ? historical[key] : '') || key;
+  },
+});
 const statuses = {
   concluida: ['Concluída', 'green'], parcial: ['Parcial', 'amber'], falhou: ['Falhou', 'red'],
   em_processamento: ['Em processamento', 'blue'], pendente: ['Aguardando', 'blue'],
@@ -84,7 +94,7 @@ function resetSession() {
     modo: 'usar_cache', finalidade: '', busy: false, notice: '', error: '',
     billing: null, billingMonth: null, users: null, audit: null, mfa: null,
     enrollment: null, recoveryCodes: null, invitation: null, restrictionRecords: [],
-    topupKey: null, topupSignature: null,
+    topupKey: null, topupSignature: null, acesys: null, storage: null,
   });
 }
 
@@ -150,14 +160,15 @@ function stats() {
   const w = state.me.carteira;
   if (w.restrita) return '';
   const post = w.modalidade === 'pos_pago';
+  const monthly = post && state.me.contrato === 2;
   return `<div class="stats">
-    <div class="stat"><div class="stat-label">${post ? 'Crédito disponível' : 'Saldo disponível'}</div>
-      <div class="stat-value" data-testid="saldo">${money(w.disponivel_centavos)}</div>
-      <div class="stat-note">${w.reservado_centavos ? `${money(w.reservado_centavos)} reservados em consultas` : post ? `${money(w.pospago_usado_centavos)} em consumo pós-pago` : 'Busca no Acesys sem cobrança'}</div></div>
+    <div class="stat"><div class="stat-label">${monthly ? 'Pós-pago em aberto' : post ? 'Crédito disponível' : 'Saldo disponível'}</div>
+      <div class="stat-value" data-testid="saldo">${money(monthly ? w.pospago_usado_centavos : w.disponivel_centavos)}</div>
+      <div class="stat-note">${w.reservado_centavos ? `${money(w.reservado_centavos)} reservados em consultas` : monthly ? 'Cobrança mensal pela Acesys' : post ? `${money(w.pospago_usado_centavos)} em consumo pós-pago` : 'Busca no Acesys sem cobrança'}</div></div>
     <div class="stat"><div class="stat-label">Consumo neste mês</div><div class="stat-value">${money(w.consumo_mensal_centavos)}</div>
       <div class="stat-note">${w.limite_mensal_centavos == null ? 'Sem limite mensal definido' : `Limite mensal de ${money(w.limite_mensal_centavos)}`}</div></div>
     <div class="stat"><div class="stat-label">Faturamento</div><div class="stat-value">${w.modalidade ? (post ? 'Pós-pago' : 'Pré-pago') : 'Aguardando ERP'}</div>
-      <div class="stat-note">Condições definidas no ERP AHR</div></div>
+      <div class="stat-note">${state.me.contrato === 2 ? 'Cobrança realizada pela Acesys' : 'Condições definidas no ERP AHR'}</div></div>
   </div>`;
 }
 
@@ -242,7 +253,7 @@ function searchView() {
       ${products.map((p) => `<label class="product ${p.liberado ? '' : 'disabled'}">
         <input type="checkbox" name="produto" value="${esc(p.id)}" ${state.products.includes(p.id) ? 'checked' : ''} ${!p.liberado || state.busy ? 'disabled' : ''}>
         <span class="product-body"><span class="product-title"><span>${esc(p.nome)}</span><span class="nowrap">${p.preco_centavos == null ? '—' : money(p.preco_centavos)}</span></span>
-        <span class="product-desc">${p.liberado ? esc(p.descricao) : 'Não liberado para este acesso'}${p.liberado && p.franquia_restante ? ` · Franquia restante: ${esc(p.franquia_restante)}` : ''}</span></span>
+        <span class="product-desc">${p.liberado ? esc(p.descricao) : esc(p.motivo_indisponivel || 'Não liberado para este acesso')}${p.liberado && p.franquia_restante ? ` · Franquia restante: ${esc(p.franquia_restante)}` : ''}</span></span>
       </label>`).join('')}
       </div>
       <div class="options">
@@ -283,14 +294,18 @@ const fieldNames = {
   quantidade: 'Quantidade', data_ultimo_protesto: 'Último protesto', cobertura: 'Cobertura',
 };
 
-function dataView(result) {
+function dataView(result, product = result?.produto) {
   if (!result?.dados) return '';
-  const rows = Object.entries(result.dados).filter(([k]) => fieldNames[k]).map(([k, v]) => {
+  const custom = product && !Object.hasOwn(builtinNames, product);
+  const rows = Object.entries(result.dados).filter(([k]) => Object.hasOwn(fieldNames, k) ||
+    (custom && !['titulos', 'ocorrencias'].includes(k))).map(([k, v]) => {
     let value = v;
-    if (k.endsWith('_centavos')) value = money(v);
+    if (k.endsWith('_centavos') && typeof v === 'number') value = money(v);
     else if (typeof v === 'boolean') value = v ? 'Sim' : 'Não';
-    else if (k.startsWith('data_')) value = date(v);
-    return `<div class="data-row"><dt>${esc(fieldNames[k])}</dt><dd>${esc(value)}</dd></div>`;
+    else if (k.startsWith('data_') && typeof v === 'string') value = date(v);
+    else if (v !== null && typeof v === 'object') value = JSON.stringify(v);
+    const label = Object.hasOwn(fieldNames, k) ? fieldNames[k] : k.replaceAll('_', ' ').replace(/^./, (s) => s.toUpperCase());
+    return `<div class="data-row"><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
   }).join('');
   let extra = '';
   if (Array.isArray(result.dados.titulos) && result.dados.titulos.length) {
@@ -311,14 +326,16 @@ function resultView(c) {
     <div class="card-head"><div><h2>Resultado da consulta</h2>
       <p class="muted small">${esc(c.cadastro.nome)} · ${esc(c.cadastro.documento)} · ${esc(date(c.criado_em))}</p></div>
       ${badge(c.status)}</div>
-    <p class="muted small">${Object.values(c.itens).some(i => i.simulado) ? 'Dados simulados para demonstração. ' : ''}${c.dados_excluidos ? 'Os dados desta consulta foram excluídos após o período de retenção. ' : ''}Finalidade: ${esc(purposes[c.finalidade] || c.finalidade)}.</p>
+    <p class="muted small">${Object.values(c.itens).some(i => i.simulado) ? 'Dados simulados para demonstração. ' : ''}${c.dados_excluidos ? (c.contrato === 2 ? '' : 'Os dados desta consulta foram excluídos após o período de retenção. ') : ''}Finalidade: ${esc(purposes[c.finalidade] || c.finalidade)}.</p>
+    ${storageStatusView(c)}
     ${c.estornada ? `<p class="alert info">Consulta estornada: ${money(c.estorno?.valor_centavos)}.</p>` : ''}
     <div class="results">${Object.values(c.itens).map((i) => `<article class="result">
       <div class="result-head"><h3>${esc(names[i.produto])}</h3>${badge(i.status)}</div>
       ${['falhou', 'em_verificacao'].includes(i.status) ? `<p class="muted small">${esc(i.erro)}</p>` : ''}
       ${i.status === 'pendente' ? '<p class="muted small">Aguardando resposta do fornecedor…</p>' : ''}
-      ${dataView(i)}
-      ${i.anterior ? `<p class="small section-space"><span class="badge amber">Resultado anterior desatualizado</span></p>${dataView(i.anterior)}` : ''}
+      ${dataView(i, i.produto)}
+      ${i.anterior ? `<p class="small section-space"><span class="badge amber">Resultado anterior desatualizado</span></p>${dataView(i.anterior, i.produto)}` : ''}
+      ${i.comercial?.fiscal ? `<p class="muted small">CBS ${esc(i.comercial.fiscal.cbs_percentual)}% · IBS ${esc(i.comercial.fiscal.ibs_percentual)}%${i.comercial.fiscal.vigencia_inicio ? ` · Vigência fiscal desde ${esc(date(i.comercial.fiscal.vigencia_inicio))}` : ''}</p>` : ''}
       ${i.fonte ? `<div class="result-meta">Fonte: ${esc(i.fonte)} · ${esc(i.fornecedor)}${i.simulado ? ' (simulado)' : ''}<br>
         ${i.atualidade === 'base_periodica' ? 'Base periódica' : i.simulado ? 'Consulta atual simulada' : 'Consulta atual'}
         ${i.atualizado_na_fonte_em ? ` · Fonte atualizada em ${esc(date(i.atualizado_na_fonte_em))}` : ''}<br>
@@ -330,6 +347,8 @@ function resultView(c) {
     <div class="total"><span>${c.status === 'em_processamento' ? 'Valor reservado' : 'Total cobrado'}</span>
       <span>${money(c.status === 'em_processamento' ? c.cobranca.reservado_centavos : c.cobranca.cobrado_centavos)}</span></div>
     ${c.status !== 'em_processamento' && c.cobranca.liberado_centavos ? `<p class="muted small">${money(c.cobranca.liberado_centavos)} da reserva foram liberados.</p>` : ''}
+    ${Object.values(c.itens).some(i => i.resultado_indisponivel) ? '<p class="alert info">Um resultado não está mais disponível no Acesys.</p>' : ''}
+    ${refundView(c)}
   </section>`;
 }
 
@@ -361,7 +380,7 @@ function billingView() {
   const b = c?.faturamento;
   let html = stats();
   html += `<section class="card"><div class="card-head"><div><h2>Condições de faturamento</h2>
-    <p class="muted small">Recebidas do cadastro do cliente no ERP AHR. Para alterar, entre em contato com a equipe AHR.</p></div>
+    <p class="muted small">${state.me.contrato === 2 ? 'Serviços e preços definidos globalmente no ERP AHR. A Acesys cobra mensalmente o consumo da sua empresa.' : 'Recebidas do cadastro do cliente no ERP AHR. Para alterar, entre em contato com a equipe AHR.'}</p></div>
     ${c ? `<span class="badge ${c.ativo ? 'green' : 'red'}">${c.ativo ? 'Ativo' : 'Suspenso'}</span>` : '<span class="badge amber">Aguardando configuração</span>'}</div>`;
   if (c) {
     const details = [
@@ -371,7 +390,9 @@ function billingView() {
       ['Versão recebida', c.versao],
       ['Vigente desde', date(c.vigente_desde)],
     ];
-    if (b.modalidade === 'pos_pago') details.push(['Limite de crédito', money(b.limite_credito_centavos)]);
+    if (b.modalidade === 'pos_pago' && (state.me.contrato !== 2 || b.limite_credito_centavos != null)) {
+      details.push(['Limite de crédito', money(b.limite_credito_centavos)]);
+    }
     if (b.dia_fechamento) details.push(['Dia de fechamento', b.dia_fechamento]);
     if (b.dia_vencimento) details.push(['Dia de vencimento', b.dia_vencimento]);
     if (b.contato_cobranca) details.push(['Contato para cobrança', b.contato_cobranca]);
@@ -382,15 +403,27 @@ function billingView() {
     details.push(['Emissão da NFS-e', { manual: 'Manual', pagamento: 'Após o pagamento', consumo: 'Por consumo' }[b.nfse ?? 'manual']]);
     html += `<dl class="details">${details.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
       ${state.me.configuracoes_agendadas.map((f) => `<p class="muted small">Versão ${esc(f.versao)} agendada para ${esc(date(f.vigente_desde))}.</p>`).join('')}
-      <div class="table-wrap"><table><thead><tr><th>Consulta liberada</th><th>Preço</th><th>Limite mensal</th></tr></thead>
+      ${c.vigencia_fiscal ? `<p class="muted small">Tributação vigente desde ${esc(date(c.vigencia_fiscal.inicio))}. ${c.vigencia_fiscal.cbs_efetivo ? 'CBS e IBS efetivamente cobrados.' : 'CBS e IBS informativos neste período.'}</p>` : ''}
+      <div class="table-wrap"><table><thead><tr><th>Consulta liberada</th><th>Preço</th><th>Limite mensal</th>${c.vigencia_fiscal ? '<th>CBS / IBS</th>' : ''}</tr></thead>
       <tbody>${c.produtos.map((p) => `<tr><td>${esc(names[p.produto])}</td><td>${money(p.preco_centavos)}</td>
-      <td>${p.limite_mensal_centavos == null ? '—' : money(p.limite_mensal_centavos)}</td></tr>`).join('')}</tbody></table></div>`;
+      <td>${p.limite_mensal_centavos == null ? '—' : money(p.limite_mensal_centavos)}</td>
+      ${c.vigencia_fiscal ? `<td>${p.fiscal ? `${esc(p.fiscal.cbs_percentual)}% / ${esc(p.fiscal.ibs_percentual)}%` : '—'}</td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+    const historical = state.me.carteira?.saldo_pre_pago_centavos ?? 0;
+    if (state.me.contrato === 2 && historical > 0) {
+      html += `<p class="muted small section-space">Saldo pré-pago anterior preservado: ${money(historical)}. Para utilizar ou receber esse valor, entre em contato com a Acesys.</p>`;
+    }
   }
   html += '</section>';
 
+  html += storageView();
   html += chargesView();
 
-  if (state.me.demo && !state.me.integracao_erp && ['completo', 'administrador'].includes(state.me.usuario.perfil)) {
+  if (state.me.contrato === 2 && state.me.demo && !state.me.integracao_erp && state.me.acesso_financeiro && b?.modalidade === 'pre_pago') {
+    html += `<section class="card"><div class="card-head"><div><h2>Demonstração de recarga</h2></div></div>
+      <button class="btn secondary" data-demo-erp="creditar" ${state.busy ? 'disabled' : ''}>Simular recarga de R$ 50,00</button></section>`;
+  }
+
+  if (state.me.contrato !== 2 && state.me.demo && !state.me.integracao_erp && ['completo', 'administrador'].includes(state.me.usuario.perfil)) {
     html += `<section class="card"><div class="card-head"><div><h2>Simular envio do ERP AHR</h2>
       <p class="muted small">Disponível somente na demonstração. Os eventos passam pela mesma verificação de assinatura da integração.</p></div></div>
       ${c ? `<form id="demo-config" class="demo-form">
@@ -429,6 +462,7 @@ function render() {
     faturamento: ['Saldo e faturamento', 'Acompanhe o consumo e as condições comerciais da sua empresa.'],
     usuarios: ['Usuários', 'Gerencie os acessos e os limites dos usuários da sua empresa.'],
     seguranca: ['Segurança', 'Proteja o acesso à sua conta.'],
+    acesys: ['Administração Acesys', 'Acompanhe a configuração global, o faturamento mensal e os pagamentos dos clientes.'],
   };
   const [title, subtitle] = titles[state.page];
   const config = state.me.configuracao;
@@ -438,16 +472,18 @@ function render() {
   else if (state.page === 'detalhe') content = `<p><button class="link" data-nav="historico">← Voltar ao histórico</button></p>${resultView(state.result)}`;
   else if (state.page === 'usuarios') content = usersView();
   else if (state.page === 'seguranca') content = securityView();
+  else if (state.page === 'acesys') content = acesysView();
   else content = billingView();
 
   app.innerHTML = `<div class="shell">
     <aside class="sidebar">${brand()}<nav class="nav" aria-label="Navegação principal">
       ${[['consultas', 'Nova consulta'], ['historico', 'Histórico'],
         ...(state.me.acesso_financeiro ? [['faturamento', 'Saldo e faturamento']] : []),
+        ...(state.me.operador_acesys ? [['acesys', 'Administração Acesys']] : []),
         ...(state.me.usuario.perfil === 'administrador' ? [['usuarios', 'Usuários']] : []),
         ['seguranca', 'Segurança']].map(([id, label]) =>
         `<button data-nav="${id}" class="${state.page === id || (id === 'historico' && state.page === 'detalhe') ? 'active' : ''}">${label}</button>`).join('')}
-    </nav><div class="sidebar-bottom"><strong>${esc(state.me.empresa.nome)}</strong>${state.me.empresa.fonte === 'demo' ? 'Acesys com dados fictícios' : 'Acesys conectado somente para leitura'}</div></aside>
+    </nav><div class="sidebar-bottom"><strong>${esc(state.me.empresa.nome)}</strong>${state.me.empresa.fonte === 'demo' ? 'Acesys com dados fictícios' : state.me.armazenamento?.configurado ? 'Acesys: consultas e armazenamento de resultados' : 'Acesys conectado somente para leitura'}</div></aside>
     <div class="main"><header class="topbar"><div class="company">${esc(state.me.empresa.nome)}</div>
       <div class="user"><span class="muted small user-name">${esc(state.me.usuario.nome)}</span><button class="btn secondary small-btn" id="logout">Sair</button></div></header>
       <main class="content">
@@ -456,7 +492,7 @@ function render() {
         <div class="page-head"><div><h1>${title}</h1><p class="muted">${subtitle}</p></div></div>
         ${messages()}
         ${(state.me.carteira.alertas ?? []).map(a => `<div class="alert info">${esc(a.mensagem)}</div>`).join('')}
-        ${!config || !config.ativo ? `<div class="alert info">${!config ? 'Aguardando a configuração de faturamento do ERP AHR.' : 'O portal desta empresa está suspenso no ERP AHR. O histórico continua disponível.'}</div>` : ''}
+        ${!config || !config.ativo ? `<div class="alert info">${!config ? (state.me.contrato === 2 ? 'Aguardando a configuração global dos serviços no ERP AHR.' : 'Aguardando a configuração de faturamento do ERP AHR.') : 'O portal desta empresa está suspenso no ERP AHR. O histórico continua disponível.'}</div>` : ''}
         ${content}
       </main>
     </div></div>`;
@@ -518,6 +554,7 @@ async function navigate(page) {
     state.ledger = (await api('/carteira/lancamentos')).lancamentos;
     await loadBilling();
   }
+  if (page === 'acesys') await loadAcesys();
   if (page === 'usuarios') await loadUsers();
   if (page === 'seguranca') state.mfa = await api('/auth/mfa');
   if (page === 'consultas' && state.page !== 'consultas') {

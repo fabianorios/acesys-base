@@ -108,7 +108,7 @@ function chargesView() {
   let html = '';
   if (b?.modalidade === 'pre_pago') {
     html += `<section class="card"><div class="card-head"><div><h2>Solicitar recarga</h2>
-      <p class="muted small">Valor mínimo de R$ 5,00. O saldo será liberado após a confirmação do pagamento pelo ERP AHR.</p></div></div>
+      <p class="muted small">Valor mínimo de R$ 5,00. O saldo será liberado após a confirmação do pagamento ${state.me.contrato === 2 ? 'pela Acesys' : 'pelo ERP AHR'}.</p></div></div>
       ${f.integracao === 'desativada' ? '<p class="muted">A solicitação de recargas pelo portal ainda não está habilitada. Entre em contato com a equipe AHR.</p>' :
       `<form data-form="recarga" class="form-grid">
         ${field('Valor da recarga (R$)', 'valor', '50.00', 'number', 'min="5" max="10000000" step="0.01" required')}
@@ -120,29 +120,31 @@ function chargesView() {
   }
 
   html += `<section class="card"><div class="card-head"><div><h2>Cobranças</h2>
-    <p class="muted small">Recargas, fechamentos mensais e mensalidades.</p></div>
+    <p class="muted small">${state.me.contrato === 2 ? 'Fechamentos mensais e cobranças anteriores.' : 'Recargas, fechamentos mensais e mensalidades.'}</p></div>
     <button class="btn secondary small-btn" data-g="atualizar-faturamento" ${dis()}>Atualizar</button></div>`;
   if (f.divida_estorno_centavos) html += `<p class="alert">Dívida de estorno: ${money(f.divida_estorno_centavos)}.</p>`;
   if (f.credito_proximo_fechamento_centavos) html += `<p class="alert info">Crédito para o próximo fechamento: ${money(f.credito_proximo_fechamento_centavos)}.</p>`;
   if (!f.cobrancas.length) html += '<div class="empty">Nenhuma cobrança registrada.</div>';
   for (const ch of f.cobrancas) {
-    const [label, color] = chargeStatuses[ch.status] ?? [ch.status, ''];
+    let [label, color] = chargeStatuses[ch.status] ?? [ch.status, ''];
+    if (ch.local && ch.status === 'solicitada') label = 'Aguardando pagamento à Acesys';
     const e = ch.emissao;
     const open = ['solicitada', 'emitida'].includes(ch.status);
     html += `<article class="charge" data-charge="${esc(ch.id)}">
       <div class="charge-head"><div><strong>${ch.tipo === 'recarga' ? 'Recarga' : `Fechamento até ${esc(date(ch.periodo))}`}</strong>
         <div class="muted small">${esc(date(ch.criado_em))} · ${ch.meio === 'pix' ? 'Pix' : 'Boleto'}${e?.vencimento || ch.vencimento ? ` · Vencimento ${esc(date(e?.vencimento || ch.vencimento))}` : ''}</div></div>
         <div class="actions"><strong>${money(ch.valor_centavos)}</strong><span class="badge ${color}">${esc(label)}</span></div></div>
+      ${open && ch.local ? `<p class="small">${esc(ch.instrucoes)}</p>` : ''}
       ${ch.tipo === 'fechamento' ? `<p class="small">Consumo: ${money(ch.consumo_centavos)} · Mensalidade: ${money(ch.mensalidade_centavos)}${ch.credito_centavos ? ` · Crédito aplicado: ${money(ch.credito_centavos)}` : ''}</p>` : ''}
       ${open && e?.pix_emv ? `<p class="small">Pix copia e cola</p><pre class="payment-code">${esc(e.pix_emv)}</pre><button class="btn secondary small-btn" data-copy="${esc(e.pix_emv)}">Copiar Pix</button>` : ''}
       ${open && e?.linha_digitavel ? `<p class="small">Linha digitável do boleto</p><pre class="payment-code">${esc(e.linha_digitavel)}</pre><button class="btn secondary small-btn" data-copy="${esc(e.linha_digitavel)}">Copiar linha digitável</button>` : ''}
       ${open && safeUrl(e?.pdf_url) ? ` <a class="btn secondary small-btn" href="${esc(safeUrl(e.pdf_url))}" target="_blank" rel="noopener noreferrer">Abrir PDF</a>` : ''}
-      ${ch.envio && ch.envio.status !== 'enviado' ? `<p class="small muted">${ch.envio.status === 'conflito' ? 'O ERP AHR informou um conflito no envio desta cobrança.' : 'Envio ao ERP AHR pendente. O portal tentará novamente automaticamente.'}</p>` : ''}
+      ${ch.envio && !['enviado', 'cancelado'].includes(ch.envio.status) ? `<p class="small muted">${ch.envio.status === 'conflito' ? 'O ERP AHR informou um conflito no envio desta cobrança.' : 'Envio ao ERP AHR pendente. O portal tentará novamente automaticamente.'}</p>` : ''}
       ${ch.motivo ? `<p class="small muted">Motivo: ${esc(ch.motivo)}</p>` : ''}
-      ${state.me.demo && f.integracao === 'demonstracao' ? `<div class="actions section-space">
+      ${state.me.demo && (f.integracao === 'demonstracao' || (f.integracao === 'acesys' && ch.local)) ? `<div class="actions section-space">
         ${open ? `<button class="btn secondary small-btn" data-demo-charge="pagar" data-id="${esc(ch.id)}" ${dis()}>Simular pagamento</button>
         <button class="btn secondary small-btn" data-demo-charge="cancelar" data-id="${esc(ch.id)}" ${dis()}>Simular cancelamento</button>` : ''}
-        ${ch.status === 'paga' ? `<button class="btn secondary small-btn" data-demo-charge="nfse" data-id="${esc(ch.id)}" ${dis()}>Simular NFS-e</button>
+        ${ch.status === 'paga' && !ch.local ? `<button class="btn secondary small-btn" data-demo-charge="nfse" data-id="${esc(ch.id)}" ${dis()}>Simular NFS-e</button>
         <button class="btn secondary small-btn" data-demo-charge="estornar" data-id="${esc(ch.id)}" ${dis()}>Simular estorno</button>` : ''}
       </div>` : ''}
     </article>`;
@@ -186,7 +188,7 @@ function chargesView() {
     }).join('')}</tbody></table></div>` : '<div class="empty">Nenhuma NFS-e emitida.</div>'}
   </section>`;
 
-  if (state.me.demo && !state.me.integracao_erp && c) {
+  if (state.me.demo && !state.me.integracao_erp && c && (state.me.contrato !== 2 || state.me.operador_acesys)) {
     html += `<section class="card"><div class="card-head"><div><h2>Documentos não cadastrados</h2>
       <p class="muted small">Simule a liberação, pelo ERP AHR, de consultas a documentos que ainda não estão no Acesys.</p></div></div>
       <button class="btn secondary" data-g="demo-documentos" ${dis()}>${c.permitir_nao_cadastrados ? 'Desativar consulta de documentos não cadastrados' : 'Permitir consulta de documentos não cadastrados'}</button>
@@ -262,6 +264,7 @@ function usersView() {
 async function loadBilling(month = state.billingMonth) {
   state.billing = await api(`/faturamento${month ? `?mes=${encodeURIComponent(month)}` : ''}`);
   state.billingMonth = state.billing.resumo.mes;
+  if (state.me?.contrato === 2) await loadStorage(state.billingMonth);
 }
 
 async function loadUsers() {
@@ -410,7 +413,7 @@ document.addEventListener('click', (event) => {
       await loadBilling();
       await refresh();
       state.ledger = (await api('/carteira/lancamentos')).lancamentos;
-      state.notice = 'Evento simulado do ERP AHR recebido.';
+      state.notice = state.me.contrato === 2 ? 'Operação simulada concluída.' : 'Evento simulado do ERP AHR recebido.';
     });
   } else if (t.dataset.revoke) {
     action(async () => {

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { PRODUCTS } from './providers.mjs';
+import { PRODUCTS, newProducts } from './providers.mjs';
 import { documentType, isObject, normalizeDocument } from './util.mjs';
 
 export class ProviderError extends Error {
@@ -122,7 +122,7 @@ function renderTemplate(value, vars) {
   return value;
 }
 
-function validateCustom(custom) {
+function validateCustom(custom, catalog = PRODUCTS) {
   if (!isObject(custom)) throw new Error('Mapeamento de fornecedores inválido.');
   for (const [id, p] of Object.entries(custom)) {
     if (!/^[a-z][a-z0-9_]*$/.test(id) || Object.hasOwn(definitions, id) || !isObject(p)) {
@@ -130,7 +130,7 @@ function validateCustom(custom) {
     }
     if (typeof p.nome !== 'string' || !isObject(p.consultas)) throw new Error(`Configure nome e consultas de ${id}.`);
     for (const [product, q] of Object.entries(p.consultas)) {
-      if (!Object.hasOwn(PRODUCTS, product) || !isObject(q)) throw new Error(`Produto inválido em ${id}.`);
+      if (!Object.hasOwn(catalog, product) || !isObject(q)) throw new Error(`Produto inválido em ${id}.`);
       const variants = q.cpf || q.cnpj ? [q.cpf, q.cnpj].filter(Boolean) : [q];
       for (const v of variants) {
         let url;
@@ -178,12 +178,42 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
     ? JSON.parse(readFileSync(env.PORTAL_PROVIDERS_CONFIG, 'utf8'))
     : {};
   const customProviders = custom.fornecedores ?? {};
-  validateCustom(customProviders);
+  const extra = newProducts(custom);
+  const catalog = { ...PRODUCTS, ...extra };
+  validateCustom(customProviders, catalog);
   const defs = { ...definitions };
+  for (const [id, d] of Object.entries(definitions)) {
+    const aliases = Object.keys(extra).filter((p) => extra[p].base && d.produtos.includes(extra[p].base));
+    if (aliases.length) {
+      defs[id] = {
+        ...d,
+        produtos: [...d.produtos, ...aliases],
+        custos: { ...d.custos, ...Object.fromEntries(aliases.map((p) => [p, d.custos[extra[p].base]])) },
+      };
+    }
+  }
+  const integrationProduct = (id, product) => {
+    const base = Object.hasOwn(extra, product) ? extra[product].base : null;
+    if (!base) return product;
+    const d = Object.hasOwn(defs, id) ? defs[id] : null;
+    if (d?.custom) {
+      if (Object.hasOwn(d.custom.consultas, product)) return product;
+      if (Object.hasOwn(d.custom.consultas, base)) return base;
+      return product;
+    }
+    return base;
+  };
   for (const [id, p] of Object.entries(customProviders)) {
+    const aliases = Object.keys(extra).filter((product) => extra[product].base &&
+      !Object.hasOwn(p.consultas, product) && Object.hasOwn(p.consultas, extra[product].base));
     defs[id] = {
-      nome: p.nome, produtos: Object.keys(p.consultas), secrets: [],
-      custos: p.custos_centavos ?? {}, custom: p,
+      nome: p.nome, produtos: [...Object.keys(p.consultas), ...aliases], secrets: [],
+      custos: aliases.length ? {
+        ...Object.fromEntries(aliases.filter((product) => p.custos_centavos?.[extra[product].base] !== undefined)
+          .map((product) => [product, p.custos_centavos[extra[product].base]])),
+        ...(p.custos_centavos ?? {}),
+      } : p.custos_centavos ?? {},
+      custom: p,
       alfanumerico: p.aceita_cnpj_alfanumerico === true,
     };
   }
@@ -195,7 +225,7 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   for (const [id, values] of Object.entries(costs)) {
     if (!Object.hasOwn(defs, id) || !isObject(values)) throw new Error('PORTAL_PROVIDER_COSTS contém fornecedor inválido.');
     for (const [p, value] of Object.entries(values)) {
-      if (!Object.hasOwn(PRODUCTS, p) || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      if (!Object.hasOwn(catalog, p) || typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         throw new Error('Custo de fornecedor inválido.');
       }
     }
@@ -206,7 +236,7 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   function validateOrder(order) {
     if (!isObject(order)) throw new Error('ordem de fornecedores inválida.');
     for (const [product, list] of Object.entries(order)) {
-      if (!Object.hasOwn(PRODUCTS, product) || !Array.isArray(list) ||
+      if (!Object.hasOwn(catalog, product) || !Array.isArray(list) ||
           list.some((id) => !Object.hasOwn(defs, id) || !defs[id].produtos.includes(product))) {
         throw new Error(`Ordem inválida para ${product}.`);
       }
@@ -227,7 +257,8 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   }
 
   function cost(id, product) {
-    const value = costs[id]?.[product] ?? defs[id].custos?.[product];
+    const base = integrationProduct(id, product);
+    const value = costs[id]?.[product] ?? (base !== product ? costs[id]?.[base] : undefined) ?? defs[id].custos?.[product];
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   }
 
@@ -238,6 +269,9 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   }
 
   function supports(id, product, r) {
+    return supportsIntegration(id, integrationProduct(id, product), r);
+  }
+  function supportsIntegration(id, product, r) {
     const d = defs[id];
     if (!d || !d.produtos.includes(product)) return false;
     const type = documentType(r.documento);
@@ -255,6 +289,9 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   }
 
   function credentials(id, product, r) {
+    return credentialsIntegration(id, integrationProduct(id, product), r);
+  }
+  function credentialsIntegration(id, product, r) {
     const d = defs[id];
     const names = [...d.secrets];
     if (d.custom) names.push(...Object.values(customRequest(id, product, r)?.cabecalhos_env ?? {}));
@@ -273,12 +310,26 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
       routing[product] ?? defaultOrder[product] ?? [];
   }
 
-  function available(product, r, companyId) {
-    return order(product, r, companyId).some((id) =>
-      enabled.has(id) && supports(id, product, r) && credentials(id, product, r) && cost(id, product) !== null);
+  function selected(product, r, companyId, commercial) {
+    if (!commercial) return order(product, r, companyId);
+    return [commercial.fornecedor, commercial.fornecedor_alternativo].filter(Boolean);
+  }
+  function selectedCost(id, product, commercial) {
+    if (commercial && id === commercial.fornecedor) return commercial.custo_centavos;
+    if (commercial && id === commercial.fornecedor_alternativo && Object.hasOwn(commercial, 'custo_alternativo_centavos')) {
+      return commercial.custo_alternativo_centavos ?? null;
+    }
+    return cost(id, product);
+  }
+  function available(product, r, companyId, commercial = null) {
+    return selected(product, r, companyId, commercial).some((id) =>
+      enabled.has(id) && supports(id, product, r) && credentials(id, product, r) && selectedCost(id, product, commercial) !== null);
   }
 
   function build(id, product, r, creds) {
+    return buildIntegration(id, integrationProduct(id, product), r, creds);
+  }
+  function buildIntegration(id, product, r, creds) {
     const doc = r.documento;
     const type = documentType(doc);
     const json = (url, body, headers = {}) => ({
@@ -352,6 +403,9 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
   }
 
   function parse(id, product, r, body) {
+    return parseIntegration(id, integrationProduct(id, product), r, body);
+  }
+  function parseIntegration(id, product, r, body) {
     if (!isObject(body)) invalid();
     const type = documentType(r.documento);
     const result = (dados, extra = {}) => ({
@@ -596,7 +650,7 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
     const d = defs[id];
     const creds = credentials(id, product, r);
     if (!creds) before('CREDENCIAIS_AUSENTES');
-    const unitCost = cost(id, product);
+    const unitCost = selectedCost(id, product, context.comercial);
     if (unitCost === null) before('CUSTO_NAO_CONFIGURADO');
     const st = state(id);
     if (st.until > Date.now()) before('FORNECEDOR_SUSPENSO_TEMPORARIAMENTE');
@@ -604,7 +658,7 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
 
     const request = build(id, product, r, creds);
     const configuredTimeout = env.PORTAL_PROVIDER_TIMEOUT_MS;
-    const timeout = configuredTimeout ? Number(configuredTimeout) : PRODUCTS[product].credito ? 30000 : 10000;
+    const timeout = configuredTimeout ? Number(configuredTimeout) : catalog[product]?.credito ? 30000 : 10000;
     const attempt = {
       id: randomUUID(), empresa_id: context.empresa_id, consulta_id: context.consulta_id,
       fornecedor: d.nome, produto: product, status: 'enviado',
@@ -685,6 +739,7 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
       attempt.status = 'sucesso';
       return {
         ...result, simulado: false, fornecedor: d.nome,
+        ...(context.comercial ? { fornecedor_id: id } : {}),
         consultado_em: now(), cache: false,
       };
     } catch (err) {
@@ -708,10 +763,12 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
 
   return {
     real: true,
+    catalog: extra,
     available,
     async consultar(product, r, context = {}) {
       if (!context.empresa_id) throw new Error('Empresa obrigatória para consulta ao fornecedor.');
-      const list = order(product, r, context.empresa_id);
+      const commercial = context.comercial ?? null;
+      const list = selected(product, r, context.empresa_id, commercial);
       let calls = 0;
       let lastError = new ProviderError('indisponivel', 'FORNECEDOR_INDISPONIVEL');
       let approvedCost = null;
@@ -719,11 +776,14 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
         if (calls >= 2) break;
         if (!enabled.has(id) || !supports(id, product, r)) continue;
         if (!credentials(id, product, r)) continue;
-        const c = cost(id, product);
+        const c = selectedCost(id, product, commercial);
         if (c === null) continue;
         if (approvedCost === null) {
           const configured = custom.limite_custo_centavos?.[product];
-          approvedCost = typeof configured === 'number' ? configured : c;
+          const alternative = commercial?.fornecedor_alternativo &&
+            typeof commercial.custo_alternativo_centavos === 'number' ? commercial.custo_alternativo_centavos : null;
+          // An alternative cost published by the ERP authorizes fallback at that cost.
+          approvedCost = typeof configured === 'number' ? configured : Math.max(c, alternative ?? c);
         }
         if (c > approvedCost) continue;
         const st = state(id);
@@ -737,6 +797,16 @@ export function createRealProviders({ env = {}, secret = (name) => env[name], re
         }
       }
       throw lastError;
+    },
+    supports(product, id) {
+      return typeof id === 'string' && Object.hasOwn(defs, id) && defs[id].produtos.includes(product);
+    },
+    name(id) {
+      return Object.hasOwn(defs, id) ? defs[id].nome : id;
+    },
+    identify(name) {
+      if (Object.hasOwn(defs, name)) return name;
+      return Object.keys(defs).find((id) => defs[id].nome === name) ?? name;
     },
     describe() {
       return Object.fromEntries(Object.entries(defs).map(([id, d]) => [id, {

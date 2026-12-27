@@ -29,7 +29,7 @@ A senha de todas é `Demo@2026`. O modo demo escuta somente no endereço local.
 - Alfa, `1535`: falha simulada no Sintegra, com liberação do valor desse bloco.
 - Beta, `1532`: outro cadastro, pertencente à outra empresa.
 
-Em **Saldo e faturamento**, a demonstração permite simular o recebimento de alterações de preço, suspensão e pagamentos do ERP AHR.
+Entre como `admin@demo.local` e abra **Administração Acesys** para simular alterações da configuração global, suspensão, falhas de gravação e pagamentos recebidos pela Acesys.
 
 Os dados ficam em `data/demo.sqlite`. Para recomeçar, pare o servidor e remova os arquivos `data/demo.sqlite*`.
 
@@ -37,7 +37,44 @@ Os dados ficam em `data/demo.sqlite`. Para recomeçar, pare o servidor e remova 
 
 Copie `config/portal.example.json` para `config/portal.json` e ajuste os nomes das tabelas e colunas. **Os nomes do exemplo são ilustrativos**, pois o esquema real do Acesys ainda não foi levantado.
 
-Cada empresa tem sua própria conexão e seu próprio vínculo com `clients.id` do ERP AHR. A conexão deve usar um usuário Firebird dedicado, com permissão somente `SELECT`. O portal recusa `SYSDBA`, executa apenas `SELECT` com parâmetros e usa transações somente leitura, encerradas com rollback.
+Cada empresa tem sua própria conexão. Não é necessário vincular cada empresa a um cadastro no ERP AHR. A leitura dos cadastros e dos resultados usa um usuário Firebird dedicado, com permissão somente `SELECT`, em transações somente leitura. O portal recusa `SYSDBA`.
+
+### Armazenar resultados e consumo no Acesys
+
+1. Faça backup do banco Firebird e execute o procedimento primeiro em homologação.
+2. Edite uma cópia de [`sql/acesys-consultas-firebird.sql`](sql/acesys-consultas-firebird.sql): substitua `PORTAL_RO` pelo usuário de leitura existente, defina a senha de `PORTAL_RW` e ajuste o nome da tabela de identidade.
+3. Como administrador do banco, execute o arquivo em cada instalação do Acesys:
+
+   ```bash
+   isql-fb -b -user SYSDBA -fetch_password /caminho/senha-admin -ch UTF8 localhost:/caminho/acesys.fdb -i acesys-consultas-firebird.sql
+   ```
+
+   O arquivo também contém o comando para Windows. Apague a cópia que contém a senha depois da execução.
+4. Configure `fonte.armazenamento` de cada empresa, como em [`config/portal.example.json`](config/portal.example.json), e defina as credenciais separadas no ambiente.
+5. Inicie o portal. Antes de gerar um orçamento e antes de confirmar uma consulta, ele verifica a conexão, as tabelas, a identidade da instalação e as permissões.
+
+O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
+
+Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. `PORTAL_CONSUMO_DETALHADO` guarda uma linha por consulta, tipo e fornecedor, e linhas separadas para os estornos. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
+
+Antes da gravação, o portal mantém uma cópia criptografada na fila persistente `fila_acesys`, no banco do próprio portal. A fila sobrevive a reinicializações e é verificada a cada 15 segundos. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, o conteúdo da fila é apagado e a consulta local é reduzida aos dados de controle. Sem armazenamento configurado, as novas consultas ficam desativadas.
+
+Ao iniciar, o portal transfere automaticamente para essa fila o consumo detalhado que versões anteriores desta integração mantinham em `consumo_acesys`, soma esses registros aos totais agregados e apaga as linhas anteriores, tudo na mesma transação. Reiniciar o portal não repete a soma. Se a versão anterior desta integração já tiver criado as tabelas no Firebird, siga a seção de atualização no final do script SQL antes de iniciar esta versão.
+
+#### Dados que permanecem no portal
+
+| Tabela | Conteúdo |
+| --- | --- |
+| `fila_acesys`, `consultas_armazenamento` | Fila temporária com resultados, histórico e consumo detalhado até a confirmação do Acesys. Os identificadores e o estado das gravações concluídas permanecem, com o conteúdo vazio, para evitar gravações repetidas. |
+| `consumo_agregado`, `meses_acesys` | Totais mensais por empresa, tipo de consulta, versão da configuração e fornecedor, incluindo franquias, reutilizações, falhas, estornos, valores e custos, além do número de revisão. |
+| `consultas`, `orcamentos`, `resultados_acesys` | Identificadores, chaves de idempotência, empresa, usuário, cadastro para controle de acesso, datas, situação, valores cobrados por tipo, franquias, situação do estorno e referências aos dados no Acesys. Esses registros permitem repetir requisições sem cobrar novamente, aplicar limites e fazer estornos. O orçamento local fica vazio após a gravação. |
+| `lancamentos`, `empresas`, `financeiro_registros`, `cobrancas`, `pagamentos` | Saldos, reservas, lançamentos da carteira, pagamentos e estornos dos clientes finais, administrados pela Acesys no portal. |
+| `faturamento_acesys`, `cobrancas_acesys`, `eventos_globais`, `eventos` | Resumos mensais agregados enviados ao ERP AHR, cobranças recebidas do ERP e identificadores dos eventos já processados. |
+| `cache` | Referências temporárias aos resultados no Acesys, com data e fornecedor, para reutilização. Expiram em 24 horas ou, para `receita_cnpj_base`, em 7 dias. |
+
+Consultas em andamento e orçamentos ainda não utilizados mantêm temporariamente os dados necessários à execução. As tentativas dos fornecedores ficam em `tentativas_fornecedor` durante a consulta e são enviadas ao histórico no Acesys quando ela termina. O portal também mantém usuários, sessões, configurações, documentos avulsos temporários e auditoria. O modo de demonstração usa tabelas `demo_acesys_*` para simular o banco do Acesys.
+
+Para estornar uma consulta, o portal lê o consumo detalhado no Acesys ou na fila pendente. Se não conseguir ler os dados, ou se o total divergir do valor cobrado, o estorno não é realizado.
 
 O mapeamento exige:
 
@@ -98,87 +135,83 @@ Para enviar um evento assinado:
 PORTAL_ERP_SECRET='...' node scripts/enviar-evento-erp.mjs config/evento-erp.example.json
 ```
 
-O portal identifica a empresa pelo `erp_cliente_id` previamente vinculado. Eventos repetidos não são aplicados novamente. Somente versões mais recentes são aceitas, e versões com vigência futura entram em vigor na data informada. Se uma condição mudar antes da confirmação de um orçamento, o usuário precisa gerar outro orçamento.
+O portal usa a versão 2 do contrato de integração. O ERP AHR envia `global.configuracao_alterada`, com a configuração de cada tipo de serviço: ativação, fornecedor, fornecedor alternativo, custo, preço final e participação da Acesys. A mesma configuração vale para todas as empresas, inclusive as novas. Nessa integração, `erp_cliente_id` identifica a **Acesys**, que é a pagadora da AHR.
 
-A lista `produtos` contém apenas as consultas liberadas. Cada produto aceita `preco_centavos` e, opcionalmente, `limite_mensal_centavos`. `limite_mensal_centavos: null` na configuração significa ausência de limite mensal.
+- Serviços ausentes, desativados, incompletos ou sem suporte no portal ficam indisponíveis. Sem configuração global, nenhuma consulta nova é liberada.
+- O portal guarda todas as versões. Para cada instante, vale a versão com a maior data de início de vigência que já começou; em caso de empate, vale a de maior número.
+- Cada orçamento e cada consulta registram no Acesys a versão usada. Se a versão mudar antes da confirmação, o usuário precisa gerar outro orçamento.
+- O portal também consulta a configuração a cada minuto. Se o ERP estiver indisponível, continua usando a última configuração válida.
+- Limites e franquias globais são aplicados separadamente a cada cliente final.
+- Eventos repetidos não são aplicados novamente. Configurações antigas por cliente são ignoradas.
+- `vigencias_fiscais` define a tributação por data. O portal usa a última vigência cujo `inicio` seja menor ou igual à data da consulta, no horário de Brasília, preservando a redução de CBS e IBS de cada serviço. Os dados fiscais ficam registrados no orçamento e na consulta armazenados no Acesys. Consultas confirmadas mantêm os dados originais. Quando a vigência muda, o portal atualiza as estimativas de crédito; se faltarem dados para estimar um crédito, o valor fica `null`. O ERP AHR calcula os tributos definitivos no fechamento.
 
-Campos de `faturamento`:
+### Novos tipos de serviço criados no ERP AHR
 
-- `modalidade`: `pre_pago` ou `pos_pago`.
-- `meio`: `pix` ou `boleto`.
-- `limite_credito_centavos`: obrigatório no pós-pago.
-- Opcionais: `dia_fechamento`, `dia_vencimento`, `contato_cobranca`, `emissao` (`automatica` ou `aprovacao`), `centro_custo` e `nfse` (`manual`, `pagamento` ou `consumo`; padrão `manual`).
+O ERP AHR pode criar serviços com códigos no formato `^[a-z][a-z0-9_]{0,49}$`. Criar ou ativar um código novo no ERP não cria uma integração no portal. Antes de ativar o serviço no ERP, configure uma integração compatível no arquivo indicado por `PORTAL_PROVIDERS_CONFIG` e reinicie o portal.
 
-O mesmo endpoint recebe pagamentos confirmados pelo ERP:
+Há duas formas:
 
-```json
-{
-  "evento_id": "evt_erp_002",
-  "tipo": "pagamento.confirmado",
-  "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
-  "pagamento_id": "pag_001",
-  "valor_pago_centavos": 20000,
-  "modalidade": "pre_pago"
-}
-```
+1. **Reutilizar uma consulta existente.** Informe em `novos_produtos` qual serviço existente será usado como `base`:
 
-No pré-pago, o pagamento credita o saldo. No pós-pago, reduz o consumo em aberto. Cada `pagamento_id` é registrado uma única vez por empresa.
+   ```json
+   {
+     "novos_produtos": {
+       "serasa_adicional": { "base": "serasa", "descricao": "Consulta adicional ao Serasa" }
+     }
+   }
+   ```
+
+2. **Configurar uma API HTTP.** Adicione o novo código em `fornecedores.<fornecedor>.consultas`, seguindo o mapeamento da seção [Fornecedores reais](#fornecedores-reais).
+
+Depois, use exatamente o mesmo código no ERP AHR e escolha um fornecedor que atenda esse serviço. Se houver fornecedor alternativo, ele também precisa atender o serviço. O portal mostra o nome recebido do ERP e registra o consumo sob o novo código.
+
+Sem integração compatível, o portal salva a configuração, mantém esse serviço indisponível e não cobra por ele. O painel **Administração Acesys** identifica o serviço como não suportado. A resposta do portal ao ERP inclui `produtos_indisponiveis`, com o código e o motivo `SEM_INTEGRACAO_COMPATIVEL`. A versão atual do ERP AHR ainda não exibe esse campo; por isso, a equipe deve conferir o painel do portal antes de ativar novos serviços no ERP.
+
+Por padrão, novos serviços são tratados como consultas de crédito e ficam restritos aos perfis `completo` e `administrador`. Para liberar um serviço cadastral ao perfil `cadastral`, defina `"credito": false` em `novos_produtos`. Um serviço baseado em uma consulta cadastral existente herda essa permissão. Se o ERP classificar o novo serviço como crédito, ele continua restrito. Os campos opcionais `nome`, `descricao` e `tipo` (`cpf` ou `cnpj`) também podem ser definidos em `novos_produtos`.
 
 ## Faturamento
 
-A integração de cobrança é habilitada ao definir `PORTAL_ERP_URL`. O portal grava cada evento em uma fila persistente e envia para `${PORTAL_ERP_URL}/api/integracoes/portal/eventos`. A assinatura usa `PORTAL_TO_ERP_SECRET`, se definido, ou `PORTAL_ERP_SECRET`. Falhas de entrega são repetidas automaticamente, com intervalo crescente de 5 segundos até 1 hora. Uma resposta 409 interrompe o envio daquele evento até que um administrador solicite o reenvio. O mesmo evento mantém seu identificador e conteúdo em todas as tentativas.
+A AHR cobra mensalmente somente a Acesys. A Acesys cobra o preço final do cliente, retém sua participação percentual e paga o restante à AHR.
 
-Na demonstração sem `PORTAL_ERP_URL`, o portal gera Pix, boletos e notas fiscais fictícios.
+Depois do fim de cada mês, no horário de Brasília, o portal lê o consumo mensal no Firebird e envia um único `consumo.resumo` com `contrato: 2` para `${PORTAL_ERP_URL}/api/integracoes/portal/eventos`. Os totais são agregados entre todas as empresas por produto, versão da configuração e fornecedor. O envio não contém resultados, dados pessoais, identificadores de clientes finais ou de consultas, nem carteiras.
 
-Campos opcionais de `cliente.configuracao_alterada`:
+Resultados reutilizados sem cobrança e consultas que falharam não entram na quantidade cobrada. Estornos entram no mês em que ocorreram. Se houver gravações pendentes, o fechamento aguarda sua conclusão.
+
+A integração é habilitada por `PORTAL_ERP_URL`. O envio usa uma fila persistente e é assinado com `PORTAL_TO_ERP_SECRET`, se definido, ou `PORTAL_ERP_SECRET`. Falhas são repetidas automaticamente, com intervalo crescente de 5 segundos até 1 hora, mantendo o mesmo identificador e conteúdo. Uma resposta 409 interrompe o envio até um novo reenvio solicitado.
+
+O ERP informa cobranças, pagamentos, cancelamentos, estornos e NFS-e da fatura da Acesys com `contrato: 2`. Esses eventos não alteram o saldo dos clientes finais. Eventos financeiros antigos, sem `contrato`, continuam sendo aceitos para cobranças da integração anterior.
+
+### Cobrança dos clientes finais pela Acesys
+
+A Acesys cobra mensalmente todos os clientes finais no modelo pós-pago. Isso vale para empresas novas e existentes, inclusive as que antes usavam pré-pago. O cliente não precisa de saldo, e o portal não oferece novas recargas nesse modelo. As consultas continuam sujeitas aos limites globais diários, mensais e por serviço, além dos limites de cada usuário.
+
+Opcionalmente, `cobranca_local` define o meio de pagamento, o vencimento e um limite de crédito adicional:
 
 ```json
-{
-  "permitir_nao_cadastrados": false,
-  "mensalidade_centavos": 0,
-  "franquias": { "receita_cnpj": 10 },
-  "limite_diario_centavos": null,
-  "alerta_saldo_centavos": 2000
-}
+"cobranca_local": { "modalidade": "pos_pago", "meio": "boleto", "limite_credito_centavos": 50000, "dia_vencimento": 10 }
 ```
 
-- `franquias`: quantidade gratuita por produto em cada mês civil, no horário de Brasília. Consultas em cache e consultas que falham não consomem a franquia.
-- `limite_diario_centavos`: limite de gastos por dia. `alerta_saldo_centavos`: exibe um aviso quando o saldo pré-pago fica igual ou abaixo desse valor.
-- `permitir_nao_cadastrados`: permite consultar um CNPJ ou CPF que não esteja no Acesys, informando UF ou data de nascimento quando necessário. O portal não grava esses documentos no Firebird.
-- Produtos de crédito adicionais: `spc`, `boa_vista` e `quod`. O portal nunca substitui um birô por outro.
+Sem `limite_credito_centavos`, valem somente os limites globais e os limites dos usuários. Configurações anteriores com `"modalidade": "pre_pago"` continuam sendo aceitas, mas as novas consultas usam pós-pago. Saldos, lançamentos, recargas e consultas anteriores são preservados. O estorno de uma consulta pré-paga antiga devolve o valor ao saldo pré-pago anterior; a Acesys deve acertar esse saldo com o cliente. O estorno de uma consulta pós-paga já paga gera crédito para o próximo fechamento. `PORTAL_ACESYS_INSTRUCOES_PAGAMENTO` define as instruções de pagamento exibidas ao cliente.
 
-As configurações e os pagamentos da versão anterior continuam sendo aceitos. Cada nova configuração substitui a anterior; campos opcionais ausentes assumem seus valores padrão.
+Defina `PORTAL_ACESYS_OPERADORES` com os e-mails, separados por vírgula, dos usuários da equipe Acesys. Esses usuários veem **Administração Acesys**, onde podem acompanhar o faturamento, confirmar pagamentos recebidos e estornar consultas. O perfil `administrador` de uma empresa cliente não concede esse acesso.
 
-Em **Saldo e faturamento**, administradores e usuários `completo` podem solicitar recargas pré-pagas de pelo menos R$ 5,00 e visualizar Pix copia e cola, linha digitável do boleto, PDF e NFS-e. O saldo só aumenta após a confirmação do pagamento pelo ERP.
+Com o servidor SQLite parado, ou no PostgreSQL, a equipe também pode usar:
 
-O fechamento ocorre automaticamente após o fim de cada ciclo, conforme `dia_fechamento` (padrão: último dia do mês). Também é possível fechar manualmente um período já encerrado. O pós-pago cobra o consumo mais a mensalidade. O pré-pago cobra no fechamento somente a mensalidade, e o pagamento dessa mensalidade não adiciona saldo. Fechamentos com valor zero não são enviados ao ERP.
+```bash
+node src/server.mjs confirmar-pagamento EMPRESA COBRANCA_ID PAGAMENTO_ID
+node src/server.mjs estornar-consulta EMPRESA CONSULTA_ID "Motivo do estorno"
+node src/server.mjs fechar-mes AAAA-MM
+node src/server.mjs reenviar-acesys
+```
 
-Eventos financeiros recebidos em `POST /api/v1/interno/erp/eventos`:
-
-| Evento | Campos adicionais aos identificadores comuns |
-| --- | --- |
-| `cobranca.emitida` | `referencia`, `erp_titulo_id`, `meio`, `vencimento`, `pix_emv`, `linha_digitavel`, `pdf_url` |
-| `pagamento.confirmado` | Campos existentes e `referencia` opcional; quando informada, o portal confere valor e modalidade |
-| `cobranca.cancelada` | `referencia`, `motivo`; cancelar um fechamento pós-pago mantém a dívida |
-| `pagamento.estornado` | `estorno_id`, `pagamento_id`, `referencia`, `valor_centavos`, `motivo`; estorno integral |
-| `divida.regularizada` | `regularizacao_id`, `valor_centavos`, `motivo` |
-| `consulta.estornada` | `consulta_id`, `motivo`; devolve o valor uma única vez |
-| `nfse.emitida` | `referencia`, `numero`, `valor_centavos` |
-| `nfse.cancelada` | `referencia`, `numero` |
-| `conciliacao.consultar` | `mes` (`AAAA-MM`); leitura que retorna carteira, cobranças, resumo e consultas sem dados pessoais |
-
-Os campos comuns são `evento_id`, `tipo` e `erp_cliente_id`. Os valores monetários são centavos inteiros.
-
-Se um pagamento pré-pago for estornado depois que parte do saldo foi consumida, a diferença vira dívida de estorno e bloqueia novas consultas pagas até `divida.regularizada`. O estorno de uma consulta pós-paga ainda não fechada a exclui do fechamento. Se ela já estiver em um fechamento não pago, o crédito é descontado no fechamento seguinte. Se já estiver paga, o valor vai para o saldo pré-pago.
-
-O portal envia `recarga.solicitada`, `fechamento.criado` e `consumo.resumo`. O resumo do mês anterior é enviado automaticamente e pode ser reenviado pela tela. Ele inclui os custos dos fornecedores e `consumido_pre_pago_centavos`, o consumo pré-pago líquido do mês usado pelo ERP para emitir a NFS-e. A emissão de Pix, boletos e NFS-e é feita pelo ERP AHR.
+Ao atualizar uma instalação anterior, instale as tabelas no Firebird e configure a gravação antes de iniciar esta versão. Eventos antigos ainda não enviados ao ERP são cancelados; confira essas cobranças antigas e administre-as pela Acesys. Os resultados anteriores continuam disponíveis até o fim do prazo de retenção.
 
 ## Usuários e autenticação em duas etapas
 
 | Perfil | Permissões |
 | --- | --- |
 | `administrador` | Todas as consultas, faturamento, convites, gerenciamento de usuários e auditoria da própria empresa |
-| `completo` | Consultas cadastrais e de crédito, recargas e faturamento |
+| `completo` | Consultas cadastrais e de crédito e faturamento |
 | `cadastral` | Somente consultas cadastrais, sem dados financeiros da empresa |
 
 O administrador cria convites válidos por 7 dias e de uso único. O portal gera um link para o administrador enviar à pessoa convidada; não há envio automático de e-mail. É possível definir limites diários e mensais por usuário e restringir um usuário não administrador a um único cadastro. Usuários restritos veem somente as próprias consultas e não acessam o faturamento.
@@ -204,7 +237,7 @@ export PORTAL_PROVIDERS=minhareceita,opencnpj,bigdatacorp,getbyte,directdata,api
 
 As APIs contratadas diretamente com Serasa, SPC Brasil, Boa Vista e Quod dependem da documentação entregue pelo fornecedor a cada contratante. Para essas integrações, use o mapeamento configurável descrito abaixo.
 
-Cada tentativa registra fornecedor, situação, duração e custo. Os custos padrão são valores de referência; informe os valores contratados em `PORTAL_PROVIDER_COSTS`, por exemplo:
+Cada tentativa registra fornecedor, situação, duração e custo. O fornecedor principal e seu custo vêm da configuração global do ERP AHR. O custo do fornecedor alternativo vem de `custo_alternativo_centavos`. Esses custos globais prevalecem sobre os custos locais. Se o ERP enviar `custo_alternativo_centavos: null`, o portal não usa o alternativo. Somente configurações anteriores, sem esse campo, usam o custo contratado em `PORTAL_PROVIDER_COSTS`, por exemplo:
 
 ```bash
 export PORTAL_PROVIDER_COSTS='{"getbyte":{"serasa":790,"boa_vista":490}}'
@@ -212,7 +245,7 @@ export PORTAL_PROVIDER_COSTS='{"getbyte":{"serasa":790,"boa_vista":490}}'
 
 Um fornecedor sem custo conhecido não é utilizado. Esse é o caso inicial da Boa Vista pela getByte.
 
-O portal tenta no máximo dois fornecedores para o mesmo produto. A alternativa só é usada quando há comprovação de que a primeira chamada não foi processada: falha ao estabelecer a conexão ou resposta HTTP 401, 402, 403 ou 429. Por padrão, a alternativa não pode custar mais que o primeiro fornecedor; `limite_custo_centavos` permite definir outro limite. Depois de três falhas consecutivas, o fornecedor fica suspenso por um minuto.
+O portal tenta no máximo dois fornecedores para o mesmo produto. A alternativa só é usada quando há comprovação de que a primeira chamada não foi processada: falha ao estabelecer a conexão ou resposta HTTP 401, 402, 403 ou 429. Quando o ERP informa o custo alternativo, o portal permite usar a alternativa por esse custo. Nas configurações anteriores, a alternativa não pode custar mais que o primeiro fornecedor. Em ambos os casos, `limite_custo_centavos` local define um limite explícito. Depois de três falhas consecutivas, o fornecedor fica suspenso por um minuto.
 
 Tempo esgotado, erro 5xx ou resposta inválida deixam o bloco **em verificação**. O cliente não é cobrado por esse bloco, e o portal não repete a chamada automaticamente. O custo estimado do fornecedor permanece registrado para conferência.
 
@@ -226,7 +259,7 @@ Para usar outro fornecedor, copie [`config/fornecedores.example.json`](config/fo
 - Variáveis disponíveis: `${documento}`, `${tipo_documento}`, `${uf}`, `${data_nascimento}` e `${inscricao_estadual}`.
 - `resposta.campos` relaciona os campos exibidos aos caminhos da resposta. Campos reconhecidos pela tela: `situacao`, `nome`, `data_situacao`, `uf`, `inscricao_estadual`, `score`, `quantidade_pendencias`, `valor_total_centavos`, `possui_restricao`, `possui_protestos`, `quantidade`, `titulos`.
 - Informe em `falhas_antes_processamento` somente códigos que o fornecedor garanta ocorrerem antes de processar ou cobrar.
-- `ordem` define os fornecedores por produto. `ufs` e `empresas` permitem alterar essa ordem por UF ou empresa. Opcionalmente, `ufs` dentro de uma consulta limita os estados atendidos.
+- O fornecedor e o alternativo são definidos pela configuração global do ERP AHR. As opções locais `ordem`, `ufs` e `empresas` pertencem à integração anterior e não alteram essa escolha. Opcionalmente, `ufs` dentro de uma consulta limita os estados atendidos.
 
 ## Produção
 
@@ -247,7 +280,7 @@ A produção exige criptografia, cookies seguros, segredo do ERP e configuraçã
 
 ### Criptografia, auditoria e retenção
 
-Com `PORTAL_ENCRYPTION_KEY`, consultas, orçamentos, cache, cobranças, convites, documentos avulsos e segredos são armazenados com AES-256-GCM. Ao iniciar com a chave, o portal criptografa os dados antigos. Para trocar a chave, coloque a nova em `PORTAL_ENCRYPTION_KEY` e a anterior em `PORTAL_ENCRYPTION_KEYS_PREVIOUS` (separadas por vírgula), inicie o portal e depois remova a chave anterior. A demonstração cria automaticamente um arquivo `<banco>.demo-key`.
+Com `PORTAL_ENCRYPTION_KEY`, consultas, orçamentos, cache, cobranças, convites, documentos avulsos e segredos são armazenados com AES-256-GCM. Ao iniciar com a chave, o portal criptografa os dados antigos. Para trocar a chave, coloque a nova em `PORTAL_ENCRYPTION_KEY` e a anterior em `PORTAL_ENCRYPTION_KEYS_PREVIOUS` (separadas por vírgula) e inicie o portal. Mantenha a chave anterior enquanto houver backups ou dados antigos no Firebird gravados com ela. A demonstração cria automaticamente um arquivo `<banco>.demo-key`.
 
 Credenciais de fornecedores e do Firebird também podem ser gravadas criptografadas no banco. Variáveis de ambiente têm prioridade sobre esses valores.
 
@@ -259,7 +292,7 @@ node src/server.mjs retencao
 
 Pare o servidor SQLite antes de executar comandos de manutenção. No PostgreSQL, os comandos de manutenção podem ser executados com o servidor ativo.
 
-Após 90 dias, o portal exclui os dados pessoais das consultas e mantém somente os valores necessários ao faturamento. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
+Nas consultas da integração atual, o portal exclui os dados pessoais da consulta em seu próprio banco assim que o Acesys confirma a gravação. Nas consultas da integração anterior, isso ocorre após 90 dias. O portal mantém os valores necessários ao faturamento e as referências aos dados no Acesys. Consultas com gravação pendente aguardam a conclusão do envio. Essa limpeza não apaga dados do Acesys, e o portal continua carregando de lá os resultados antigos quando o usuário abre a consulta. A auditoria é mantida por 12 meses. A retenção é executada na inicialização e depois a cada hora.
 
 ### Backup e PostgreSQL
 
@@ -289,6 +322,9 @@ Para executar diretamente no PostgreSQL, instale as dependências com `npm ci` (
 | `PORTAL_DATABASE_URL` | — | Conexão PostgreSQL |
 | `PORTAL_ERP_URL` | — | Endereço do ERP; habilita o envio de cobranças |
 | `PORTAL_TO_ERP_SECRET` | `PORTAL_ERP_SECRET` | Segredo dos eventos enviados ao ERP |
+| `PORTAL_ERP_ACESYS_ID` | primeiro valor recebido | UUID da Acesys no ERP AHR; fixa o pagador aceito pelo portal |
+| `PORTAL_ACESYS_OPERADORES` | vazio | E-mails da equipe Acesys com acesso à administração global |
+| `PORTAL_ACESYS_INSTRUCOES_PAGAMENTO` | — | Instruções exibidas aos clientes para pagar à Acesys |
 | `PORTAL_ERP_TIMEOUT_MS` | `10000` | Tempo máximo de envio ao ERP |
 | `PORTAL_ENCRYPTION_KEY` | — | 32 bytes em hexadecimal ou base64 |
 | `PORTAL_ENCRYPTION_KEYS_PREVIOUS` | — | Chaves anteriores para rotação |
@@ -307,7 +343,7 @@ Para executar diretamente no PostgreSQL, instale as dependências com `npm ci` (
 npm test
 ```
 
-Os testes usam fornecedores simulados ou respostas locais. Os testes do Firebird usam um driver simulado. Para executar também o teste com um servidor Firebird local preparado com as tabelas descritas em `test/firebird.test.mjs`, defina `PORTAL_TEST_FIREBIRD=1`.
+Os testes usam fornecedores simulados ou respostas locais. Para executar também os testes com um servidor Firebird local, defina `PORTAL_TEST_FIREBIRD=1`. O teste de leitura usa as tabelas descritas em `test/firebird.test.mjs`. O teste de gravação, em `test/acesys-storage.test.mjs`, cria e remove um banco temporário em `/tmp/fbtest`, executa o script SQL com `isql-fb` e usa os usuários locais `PORTAL_RO` e `PORTAL_RW`. Execute-o somente em um servidor de testes.
 
 Para testar o PostgreSQL, defina `PORTAL_TEST_POSTGRES_URL` com uma conexão de teste que tenha permissão para criar bancos. O teste cria e remove bancos temporários.
 

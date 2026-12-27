@@ -12,7 +12,7 @@ async function fixture(t, extra = {}) {
   let time = Date.parse('2026-12-26T15:00:00.000Z');
   const sent = [];
   let failDelivery = false;
-  const app = createApp({
+  const app = createApp({ legacyIntegration: true,
     demo: true, delayMs: 0, erpSecret: secret, background: false,
     clock: () => time,
     env: { PORTAL_ERP_URL: 'http://127.0.0.1:1', PORTAL_TO_ERP_SECRET: outbound },

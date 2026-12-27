@@ -1,19 +1,22 @@
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAcesys, publicRecord, encodeId, parseSearch } from './acesys.mjs';
-import { PRODUCTS, allowedProduct, createSimulatedProviders, includedProtests } from './providers.mjs';
+import { PRODUCTS, PROVIDER_NAMES, allowedProduct, createSimulatedProviders, includedProtests, newProducts, readProviderConfig, validProductCode } from './providers.mjs';
+import { createStorage, initStorage, initStorageTracking, validateStorage } from './acesys-storage.mjs';
+import { createGlobal, demoGlobal, fiscalFor, fiscalPeriod, initGlobal, productComplete, validateLocalBilling } from './global.mjs';
 import { demoCompanies, demoUsers, demoAdmin, DEMO_PASSWORD } from './demo.mjs';
 import { createVault, vaultFromEnv, fullAccess, financialAccess, PROFILES, isProduction } from './security.mjs';
 import { createBilling, initBilling } from './billing.mjs';
 import { createAccounts, initAccounts } from './accounts.mjs';
 import { createRealProviders, providerMode, UFS } from './real-providers.mjs';
-import { localDay, startOfDay, localMonth, validDay } from './time.mjs';
+import { localDay, startOfDay, localMonth, validDay, validMonth } from './time.mjs';
 import {
-  HttpError, fail, sha256, now, hashPassword, verifyPassword, sign, verifySignature,
+  HttpError, fail, sha256, now, hashPassword, verifyPassword, sign, verifySignature, displayDocument,
   documentType, monthStart, isObject, isMoney, normalizeDocument,
 } from './util.mjs';
 
@@ -223,26 +226,35 @@ export function openDatabase(path) {
   }
   initBilling(db);
   initAccounts(db);
+  initStorage(db);
+  initStorageTracking(db);
+  initGlobal(db);
   return db;
 }
 
 export function createApp(options = {}) {
   const demo = options.demo === true;
   const env = options.env ?? {};
+  // The previous per-customer integration is retained only for compatibility with existing data.
+  const globalMode = options.legacyIntegration !== true;
   const production = !demo && isProduction(env);
   const now = () => options.clock ? new Date(options.clock()).toISOString() : new Date().toISOString();
   const companiesList = options.companies ?? (demo ? demoCompanies() : []);
   const companies = new Map();
   const erpIds = new Set();
   for (const c of companiesList) {
-    if (!validString(c.id, 80) || !validString(c.nome) || !validString(c.erp_cliente_id) ||
-        companies.has(c.id) || erpIds.has(c.erp_cliente_id)) {
+    const hasErp = c.erp_cliente_id !== undefined && c.erp_cliente_id !== null;
+    if (!validString(c.id, 80) || !validString(c.nome) ||
+        ((!globalMode || hasErp) && !validString(c.erp_cliente_id)) ||
+        companies.has(c.id) || (hasErp && erpIds.has(c.erp_cliente_id))) {
       throw new Error('Empresa inválida ou duplicada na configuração.');
     }
+    validateStorage(c);
+    validateLocalBilling(c.cobranca_local, c.id);
     if (!c.fonte || !['demo', 'firebird'].includes(c.fonte.tipo)) throw new Error(`Fonte inválida para ${c.id}.`);
     if (!demo && c.fonte.tipo === 'demo') throw new Error('Dados de demonstração exigem o modo demo.');
     companies.set(c.id, c);
-    erpIds.add(c.erp_cliente_id);
+    if (hasErp) erpIds.add(c.erp_cliente_id);
   }
 
   const db = options.database ?? openDatabase(options.dbPath ?? ':memory:');
@@ -355,7 +367,10 @@ export function createApp(options = {}) {
             a.status, a.custo, a.protocolo, a.duracao, a.id);
         },
       })
-      : createSimulatedProviders({ delayMs: options.delayMs ?? 350 }));
+      : createSimulatedProviders({
+        delayMs: options.delayMs ?? 350,
+        catalog: globalMode ? newProducts(readProviderConfig(env)) : {},
+      }));
   } catch (err) {
     db.close();
     throw err;
@@ -370,7 +385,63 @@ export function createApp(options = {}) {
       companyId, tipo, valor, modalidade, consultaId ?? null, descricao, now());
   }
 
+  let global;
+  let storage;
+  const requestCache = new AsyncLocalStorage();
+
+  function providerId(name) {
+    if (providers.identify) return providers.identify(name);
+    if (Object.hasOwn(PROVIDER_NAMES, name)) return name;
+    return Object.keys(PROVIDER_NAMES).find((id) => PROVIDER_NAMES[id] === name) ?? name;
+  }
+
+  const catalog = { ...PRODUCTS, ...(globalMode ? providers.catalog ?? {} : {}) };
+  const knownProduct = (p) => typeof p === 'string' && Object.hasOwn(catalog, p);
+  const permitted = (p, user) => {
+    if (fullAccess(user)) return true;
+    if (productExists(p)) return allowedProduct(p, user);
+    if (!knownProduct(p)) return false;
+    if (catalog[p].credito) return false;
+    // An ERP credit classification also restricts access for cadastral users.
+    const g = global?.at();
+    return g?.produtos.find((x) => x.produto === p)?.fiscal?.classificacao !== 'credito';
+  };
+  const productName = (p) => {
+    if (productExists(p)) return PRODUCTS[p].nome;
+    const g = global?.at();
+    const name = g?.produtos.find((x) => x.produto === p)?.nome;
+    return (typeof name === 'string' && name) || (knownProduct(p) ? catalog[p].nome : p);
+  };
+
+  let historicalNames = { count: -1, names: {} };
+  function historicalProductNames() {
+    const count = Number(one('SELECT COUNT(*) AS n FROM configuracoes_globais').n);
+    if (historicalNames.count !== count) {
+      const names = {};
+      for (const row of all('SELECT dados FROM configuracoes_globais ORDER BY versao')) {
+        const g = vault.unpack(row.dados, 'configuracoes_globais');
+        for (const p of g.produtos) {
+          if (!productExists(p.produto) && typeof p.nome === 'string' && p.nome) names[p.produto] = p.nome;
+        }
+      }
+      historicalNames = { count, names };
+    }
+    return historicalNames.names;
+  }
+
+  function supportsProduct(p) {
+    if (!knownProduct(p.produto)) return false;
+    if (!providers.real && providers.catalog && productExists(p.produto)) return true;
+    if (providers.supports) {
+      return providers.supports(p.produto, p.fornecedor) &&
+        (!p.fornecedor_alternativo || providers.supports(p.produto, p.fornecedor_alternativo));
+    }
+    if (providers.real) return false;
+    return true;
+  }
+
   function currentConfig(companyId) {
+    if (globalMode) return global ? global.effective(companyId) : null;
     const row = one(
       'SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde<=? ORDER BY versao DESC LIMIT 1',
       companyId, now(),
@@ -431,6 +502,33 @@ export function createApp(options = {}) {
       const ok = items.filter(success).length;
       c.status = ok === items.length ? 'concluida' : ok ? 'parcial' : 'falhou';
       c.finalizado_em = now();
+      if (c.contrato === 2) {
+        // A consultation interrupted across a closed month is billed in the current open month.
+        const month = localMonth(c.finalizado_em);
+        if (one('SELECT mes FROM faturamento_acesys WHERE mes=? AND fechado=1', month)) {
+          throw new Error('Mês de faturamento já fechado.');
+        }
+        for (const [product, item] of Object.entries(c.itens)) {
+          if (!success(item)) continue;
+          if (item.cache && item.armazenamento_id &&
+              one('SELECT id FROM resultados_acesys WHERE id=? AND empresa_id=?', item.armazenamento_id, c.empresa_id)) continue;
+          item.armazenamento_id = storage.resultId(c.empresa_id, c.id, product);
+          item.fornecedor_id ??= item.comercial?.fornecedor;
+        }
+        storage.record(c);
+        storage.track(c);
+        for (const row of all('SELECT chave,dados FROM cache WHERE empresa_id=?', c.empresa_id)) {
+          const cachedResult = vault.unpack(row.dados, 'cache');
+          if (cachedResult.consulta_origem === c.id) {
+            const item = c.itens[cachedResult.produto_origem];
+            if (item?.armazenamento_id) {
+              cachedResult.armazenamento_id = item.armazenamento_id;
+              run('UPDATE cache SET dados=? WHERE empresa_id=? AND chave=?',
+                vault.pack(cachedResult, 'cache'), c.empresa_id, row.chave);
+            }
+          }
+        }
+      }
       saveConsultation(c);
     });
   }
@@ -453,6 +551,13 @@ export function createApp(options = {}) {
       ['mfa', 'segredo', ['usuario_id']],
       ['segredos', 'dados', ['nome']],
       ['usuarios_extras', 'cadastro_restrito', ['usuario_id']],
+      ['fila_acesys', 'dados', ['id']],
+      ['configuracoes_globais', 'dados', ['versao']],
+      ['faturamento_acesys', 'dados', ['mes']],
+      ['cobrancas_acesys', 'dados', ['referencia']],
+      ['demo_acesys_resultados', 'dados', ['id']],
+      ['demo_acesys_versoes', 'dados', ['id']],
+      ['demo_acesys_detalhes', 'dados', ['id']],
     ];
     let changed = false;
     db.exec('PRAGMA secure_delete = ON');
@@ -482,20 +587,37 @@ export function createApp(options = {}) {
   }
 
   try {
+    initStorage(db);
+    initStorageTracking(db);
+    initGlobal(db);
+    storage = createStorage({
+      db, one, all, run, transaction, companies, vault, env: secretEnv, demo, now,
+      readConsultation, writeConsultation: saveConsultation,
+      driver: options.firebird, timeoutMs: options.storageTimeoutMs,
+      providerId, realProviders: () => Boolean(providers.real),
+    });
+    global = createGlobal({
+      one, all, run, transaction, vault, env, demo, now, companies, erpSecret,
+      fetch: options.erpFetch, supports: supportsProduct, storage: () => storage,
+    });
     migrateEncryption();
     transaction(() => {
       run("INSERT OR IGNORE INTO meta(chave,valor) VALUES('modo',?)", mode);
       for (const c of companies.values()) {
         const existing = wallet(c.id);
-        if (existing && existing.erp_cliente_id !== c.erp_cliente_id) {
+        const omitted = globalMode && c.erp_cliente_id == null;
+        if (existing && !omitted && existing.erp_cliente_id !== c.erp_cliente_id) {
           throw new Error(`O vínculo da empresa ${c.id} com o ERP não pode ser alterado automaticamente.`);
         }
         run('INSERT INTO empresas(id,nome,erp_cliente_id) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET nome=excluded.nome',
-          c.id, c.nome, c.erp_cliente_id);
+          c.id, c.nome, omitted ? `local:${c.id}` : c.erp_cliente_id);
+      }
+      if (globalMode) {
+        run("UPDATE saida_erp SET status='cancelado',erro='INTEGRACAO_ANTERIOR' WHERE status IN ('pendente','conflito')");
       }
       if (demo && !one("SELECT valor FROM meta WHERE chave='demo_inicializado'")) {
         for (const c of companies.values()) {
-          saveConfig(c.id, validateConfig(demoConfig(c)));
+          if (!globalMode) saveConfig(c.id, validateConfig(demoConfig(c)));
           if (c.id === 'alfa') {
             run('UPDATE empresas SET saldo=20000 WHERE id=?', c.id);
             ledger(c.id, 'recarga', 20000, 'pre_pago', null, 'Saldo inicial fictício');
@@ -505,6 +627,10 @@ export function createApp(options = {}) {
           if (companies.has(u.empresa_id)) createUser({ ...u, senha: DEMO_PASSWORD });
         }
         run("INSERT INTO meta(chave,valor) VALUES('demo_inicializado','1')");
+      }
+      if (demo && globalMode && !env.PORTAL_ERP_URL && options.demoGlobal !== false &&
+          !one('SELECT versao FROM configuracoes_globais LIMIT 1')) {
+        global.save(demoGlobal());
       }
     });
     if (demo && !one("SELECT valor FROM meta WHERE chave='demo_admin_inicializado'")) {
@@ -523,6 +649,8 @@ export function createApp(options = {}) {
           const uncertain = providers.real && item.status === 'pendente' && !item.cache;
           c.itens[item.produto] = {
             produto: item.produto, preco_centavos: item.preco_centavos,
+            ...(item.comercial ? { comercial: item.comercial } : {}),
+            ...(item.acesso_restrito !== undefined ? { acesso_restrito: item.acesso_restrito } : {}),
             status: uncertain ? 'em_verificacao' : 'falhou',
             erro: uncertain
               ? 'Consulta interrompida pela reinicialização. O fornecedor será verificado; nenhum valor foi cobrado.'
@@ -540,6 +668,7 @@ export function createApp(options = {}) {
   function available(companyId, config = currentConfig(companyId)) {
     const w = wallet(companyId);
     if (config?.faturamento.modalidade === 'pos_pago') {
+      if (config.contrato === 2 && config.faturamento.limite_credito_centavos == null) return null;
       return Math.max(0, config.faturamento.limite_credito_centavos - w.pospago_usado - w.pospago_reservado);
     }
     return w.saldo;
@@ -547,7 +676,9 @@ export function createApp(options = {}) {
 
   function requireConfig(companyId) {
     const config = currentConfig(companyId);
-    if (!config) fail(403, 'SEM_CONFIGURACAO', 'Aguardando a configuração de faturamento do ERP AHR.');
+    if (!config) fail(403, 'SEM_CONFIGURACAO', globalMode
+      ? 'Aguardando a configuração global dos serviços no ERP AHR.'
+      : 'Aguardando a configuração de faturamento do ERP AHR.');
     if (!config.ativo) fail(403, 'PORTAL_SUSPENSO', 'O portal desta empresa está suspenso no ERP AHR.');
     return config;
   }
@@ -559,43 +690,99 @@ export function createApp(options = {}) {
     ]));
   }
 
-  function cacheKey(product, r) {
+  function cacheKey(product, r, commercial = null) {
+    const base = knownProduct(product) ? catalog[product].base ?? product : product;
+    const custom = knownProduct(product) && !productExists(product) && !catalog[product].base;
     return sha256(JSON.stringify([
       providers.real ? 'v2-real' : 'v1', product, r.documento, r.uf ?? null,
-      product === 'receita_cpf' ? r.data_nascimento ?? null : null,
-      product === 'sintegra' ? r.inscricao_estadual ?? null : null,
+      base === 'receita_cpf' || custom ? r.data_nascimento ?? null : null,
+      base === 'sintegra' || custom ? r.inscricao_estadual ?? null : null,
+      ...(commercial ? ['global', commercial.fornecedor, commercial.fornecedor_alternativo ?? null] : []),
     ]));
   }
 
-  function cached(companyId, product, r) {
-    const row = one('SELECT dados,expira FROM cache WHERE empresa_id=? AND chave=?', companyId, cacheKey(product, r));
+  function commercialSnapshot(config, p) {
+    return {
+      versao: config.versao,
+      fornecedor: p.fornecedor,
+      fornecedor_alternativo: p.fornecedor_alternativo ?? null,
+      custo_centavos: p.custo_centavos,
+      ...(Object.hasOwn(p, 'custo_alternativo_centavos') ? { custo_alternativo_centavos: p.custo_alternativo_centavos } : {}),
+      preco_centavos: p.preco_centavos,
+      participacao_acesys_percentual: p.participacao_acesys_percentual,
+      ...(p.fiscal ? { fiscal: structuredClone(p.fiscal) } : {}),
+    };
+  }
+
+  function commercialFor(companyId, product) {
+    if (!globalMode) return null;
+    const config = currentConfig(companyId);
+    const p = config?.produtos.find((x) => x.produto === product);
+    return p ? commercialSnapshot(config, p) : null;
+  }
+
+  function cached(companyId, product, r, commercial = commercialFor(companyId, product)) {
+    if (globalMode && !commercial) return null;
+    const row = one('SELECT dados,expira FROM cache WHERE empresa_id=? AND chave=?', companyId, cacheKey(product, r, commercial));
     if (!row || row.expira <= Date.parse(now())) return null;
     const result = vault.unpack(row.dados, 'cache');
     if (providers.real && result.simulado) return null;
+    if (globalMode) {
+      if (!result.armazenamento_id) return null;
+      if (result.referencia_externa) {
+        const loaded = requestCache.getStore()?.get(`${companyId}:${result.armazenamento_id}`);
+        if (!loaded) return null;
+        return { ...result, ...loaded, cache: true };
+      }
+    }
     return { ...result, cache: true };
   }
 
-  function putCache(companyId, product, r, result) {
+  async function preloadCache(company, products, r) {
+    if (!globalMode) return;
+    const ids = [];
+    for (const product of products) {
+      const commercial = commercialFor(company.id, product);
+      if (!commercial) continue;
+      const row = one('SELECT dados,expira FROM cache WHERE empresa_id=? AND chave=?',
+        company.id, cacheKey(product, r, commercial));
+      if (!row || row.expira <= Date.parse(now())) continue;
+      const result = vault.unpack(row.dados, 'cache');
+      if (result.referencia_externa && result.armazenamento_id) ids.push(result.armazenamento_id);
+    }
+    if (!ids.length) return;
+    const values = await storage.readResults(company, ids);
+    let store = requestCache.getStore();
+    if (!store) {
+      store = new Map();
+      requestCache.enterWith(store);
+    }
+    for (const [id, value] of values) store.set(`${company.id}:${id}`, value);
+  }
+
+  function putCache(companyId, product, r, result, commercial = null) {
     const ttl = product === 'receita_cnpj_base' ? 7 * 24 * 3600_000 : 24 * 3600_000;
     const disabled = String(env.PORTAL_CACHE_DISABLED ?? '').split(',').map((s) => s.trim());
     if (disabled.includes(product) || disabled.includes('todos')) return;
     run(`INSERT INTO cache(empresa_id,chave,expira,dados) VALUES(?,?,?,?)
       ON CONFLICT(empresa_id,chave) DO UPDATE SET expira=excluded.expira,dados=excluded.dados`,
-      companyId, cacheKey(product, r), Date.parse(result.consultado_em) + ttl, vault.pack(result, 'cache'));
+      companyId, cacheKey(product, r, commercial), Date.parse(result.consultado_em) + ttl, vault.pack(result, 'cache'));
   }
 
   function checkProduct(product, r, config, user) {
-    if (!productExists(product)) fail(400, 'ENTRADA_INVALIDA', 'Tipo de consulta inválido.');
-    const p = PRODUCTS[product];
-    if (!allowedProduct(product, user)) fail(403, 'SEM_PERMISSAO', 'Seu usuário não tem permissão para consultas de crédito.');
+    if (!knownProduct(product)) fail(400, 'ENTRADA_INVALIDA', 'Tipo de consulta inválido.');
+    const p = { ...catalog[product], nome: productName(product) };
+    const base = p.base ?? product;
+    if (!permitted(product, user)) fail(403, 'SEM_PERMISSAO', 'Seu usuário não tem permissão para consultas de crédito.');
     const configured = config.produtos.find((x) => x.produto === product);
     if (!configured) fail(403, 'SEM_PERMISSAO', `${p.nome} não está liberado para esta empresa.`);
     const type = documentType(r.documento);
     if (!type) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui CNPJ ou CPF válido.');
     if (p.tipo && p.tipo !== type) fail(400, 'ENTRADA_INVALIDA', `${p.nome} não se aplica a este documento.`);
-    if (product === 'sintegra' && !r.uf) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui UF para consultar o Sintegra.');
-    if (product === 'receita_cpf' && !r.data_nascimento) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui data de nascimento para consultar o CPF.');
-    if (providers.real && !providers.available(product, r, user.empresa_id) && !cached(user.empresa_id, product, r)) {
+    if (base === 'sintegra' && !r.uf) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui UF para consultar o Sintegra.');
+    if (base === 'receita_cpf' && !r.data_nascimento) fail(422, 'DADOS_COMPLEMENTARES_AUSENTES', 'O cadastro no Acesys não possui data de nascimento para consultar o CPF.');
+    if (providers.real && !providers.available(product, r, user.empresa_id, ...(globalMode ? [configured] : [])) &&
+        !cached(user.empresa_id, product, r)) {
       fail(503, 'FORNECEDOR_INDISPONIVEL', `${p.nome} está indisponível para este documento. Nenhum valor foi cobrado.`);
     }
     return configured;
@@ -646,7 +833,69 @@ export function createApp(options = {}) {
 
   function canView(c, user) {
     if (user.cadastro_restrito && (c.cadastro_id !== user.cadastro_restrito || c.usuario_id !== user.id)) return false;
-    return fullAccess(user) || !Object.keys(c.itens).some((p) => PRODUCTS[p]?.credito);
+    return fullAccess(user) || !Object.entries(c.itens).some(([p, item]) =>
+      productExists(p) ? PRODUCTS[p].credito : Boolean(item.acesso_restrito) || !permitted(p, user));
+  }
+
+  function isOperator(user) {
+    if (!user || user.cadastro_restrito) return false;
+    const emails = String(env.PORTAL_ACESYS_OPERADORES ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (emails.includes(String(user.email).toLowerCase())) return true;
+    return demo && user.email === demoAdmin.email;
+  }
+
+  async function hydrate(c) {
+    const refs = Object.values(c.itens).flatMap((i) => [
+      i.armazenamento_id && i.dados === undefined ? i.armazenamento_id : null,
+      i.anterior?.armazenamento_id && i.anterior.dados === undefined ? i.anterior.armazenamento_id : null,
+    ]).filter(Boolean);
+    const archived = c.dados_excluidos && c.contrato === 2 && c.orcamento_id;
+    if (c.dados_excluidos && !archived) return c;
+    if (!refs.length && !archived) return c;
+    const values = await storage.readResults(companies.get(c.empresa_id), refs);
+    const out = structuredClone(c);
+    if (archived) {
+      const saved = await storage.readConsultationRecord(companies.get(c.empresa_id), c);
+      if (saved?.cadastro) {
+        out.cadastro = {
+          ...saved.cadastro,
+          documento: saved.cadastro.documento ? displayDocument(normalizeDocument(saved.cadastro.documento)) : '',
+        };
+        out.usuario = saved.usuario ?? null;
+        out.finalidade = saved.finalidade ?? c.finalidade;
+        if (saved.modo) out.modo = saved.modo;
+        for (const item of saved.itens ?? []) {
+          const target = out.itens[item.produto];
+          if (!target) continue;
+          if (item.comercial) target.comercial = item.comercial;
+          if (item.fornecedor) target.fornecedor_id = item.fornecedor;
+          if (item.fornecedor_nome) target.fornecedor = item.fornecedor_nome;
+          if (item.consultado_em) target.consultado_em = item.consultado_em;
+          if (item.erro) target.erro = item.erro;
+          if (item.simulado !== undefined) target.simulado = item.simulado;
+        }
+      }
+    }
+    for (const item of Object.values(out.itens)) {
+      for (const target of [item, item.anterior].filter(Boolean)) {
+        if (!target.armazenamento_id || target.dados !== undefined) continue;
+        const value = values.get(target.armazenamento_id);
+        if (value) {
+          // Preserve the consultation's own delivery metadata.
+          for (const k of ['dados', 'fonte', 'atualizado_na_fonte_em', 'atualidade']) {
+            if (value[k] !== undefined) target[k] = structuredClone(value[k]);
+          }
+          if (archived) {
+            for (const k of ['fornecedor', 'consultado_em', 'simulado']) {
+              if (target[k] === undefined && value[k] !== undefined) target[k] = value[k];
+            }
+          }
+        } else {
+          target.resultado_indisponivel = true;
+        }
+      }
+    }
+    return out;
   }
 
   function consultationView(c, user) {
@@ -654,11 +903,22 @@ export function createApp(options = {}) {
     delete out.empresa_id;
     delete out.usuario_id;
     delete out.fingerprint;
+    delete out.registro_acesys;
+    if (globalMode && !isOperator(user)) {
+      for (const item of Object.values(out.itens)) {
+        for (const target of [item, item.anterior, item.resultado_cache].filter(Boolean)) {
+          delete target.comercial;
+          delete target.consulta_origem;
+          delete target.produto_origem;
+        }
+      }
+    }
     if (out.cadastro && !fullAccess(user)) delete out.cadastro.referencias_bancarias;
     return out;
   }
 
   function configAt(cid, instant) {
+    if (globalMode) return global ? global.effective(cid, global.at(instant), instant) : null;
     const row = one(
       'SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde<=? ORDER BY versao DESC LIMIT 1',
       cid, instant,
@@ -672,6 +932,10 @@ export function createApp(options = {}) {
       one, all, run, transaction, companies, vault, env, demo, erpSecret,
       currentConfig, configAt, wallet, ledger, readConsultation,
       writeConsultation: saveConsultation, consultations, now, fetch: options.erpFetch,
+      local: globalMode,
+      onConsultationRefund(c, motivo, consumption) {
+        if (c.contrato === 2) storage.refund(c, motivo, consumption);
+      },
     });
   } catch (err) {
     db.close();
@@ -702,14 +966,27 @@ export function createApp(options = {}) {
     return acesys.get(company, id, user);
   }
 
+  function signedDemo(event) {
+    const raw = Buffer.from(JSON.stringify(event));
+    const timestamp = new Date().toISOString();
+    return receiveEvent(raw, timestamp, sign(erpSecret, timestamp, raw));
+  }
+
   function receiveEvent(raw, timestamp, signature) {
     if (!erpSecret) fail(503, 'INTEGRACAO_DESATIVADA', 'Integração com o ERP AHR não configurada.');
     if (!verifySignature(erpSecret, timestamp, raw, signature)) {
       fail(401, 'NAO_AUTENTICADO', 'Assinatura inválida ou mensagem expirada.');
     }
     const e = parseJson(raw);
+    if (e.contrato !== undefined || e.tipo === 'global.configuracao_alterada') {
+      if (!globalMode) fail(400, 'ENTRADA_INVALIDA', 'Integração global desativada.');
+      return global.receive(e, raw);
+    }
     if (!validString(e.evento_id, 120) || !validString(e.erp_cliente_id, 120)) {
       fail(400, 'ENTRADA_INVALIDA', 'Identificadores do evento inválidos.');
+    }
+    if (globalMode && e.tipo === 'cliente.configuracao_alterada') {
+      return { status: 'ignorado', motivo: 'configuracao_global' };
     }
     const company = [...companies.values()].find((c) => c.erp_cliente_id === e.erp_cliente_id);
     if (!company) fail(404, 'NAO_ENCONTRADO', 'Cliente do ERP não vinculado a uma empresa do portal.');
@@ -726,7 +1003,12 @@ export function createApp(options = {}) {
       }
 
       let response;
-      if (e.tipo === 'cliente.configuracao_alterada') {
+      if (globalMode && e.tipo === 'cliente.configuracao_alterada') {
+        response = { status: 'ignorado', motivo: 'configuracao_global' };
+      } else if (globalMode && e.tipo === 'consulta.estornada' &&
+                 readConsultation(company.id, e.consulta_id)?.contrato === 2) {
+        fail(410, 'INTEGRACAO_ANTERIOR', 'A Acesys administra os estornos das consultas dos clientes finais.');
+      } else if (e.tipo === 'cliente.configuracao_alterada') {
         const config = validateConfig(e);
         const latest = one('SELECT MAX(versao) AS versao FROM configuracoes WHERE empresa_id=?', company.id)?.versao ?? 0;
         if (config.versao <= latest) {
@@ -756,17 +1038,28 @@ export function createApp(options = {}) {
       const item = c.itens[product];
       try {
         let result;
+        const commercial = item.comercial ?? null;
         if (item.cache) {
           result = item.resultado_cache;
         } else {
-          const key = `${companyId}:${cacheKey(product, r)}`;
+          const key = `${companyId}:${cacheKey(product, r, commercial)}`;
           const shared = c.modo !== 'atualizar' ? inFlight.get(key) : null;
           if (shared) {
             result = { ...structuredClone(await shared), cache: true };
           } else {
-            const promise = Promise.resolve().then(() => providers.consultar(product, r, {
-              empresa_id: companyId, consulta_id: c.id,
-            }));
+            const promise = Promise.resolve().then(async () => {
+              const value = await providers.consultar(product, r, {
+                empresa_id: companyId, consulta_id: c.id,
+                ...(commercial ? { comercial: commercial } : {}),
+              });
+              if (!commercial || !isObject(value)) return value;
+              return {
+                ...value,
+                fornecedor_id: value.fornecedor_id ?? providerId(value.fornecedor ?? commercial.fornecedor),
+                armazenamento_id: storage.resultId(companyId, c.id, product),
+                consulta_origem: c.id, produto_origem: product,
+              };
+            });
             if (c.modo !== 'atualizar') inFlight.set(key, promise);
             try {
               result = await promise;
@@ -776,10 +1069,10 @@ export function createApp(options = {}) {
           }
           if (!success(result) || !isObject(result.dados)) throw new Error('Resposta inválida.');
           if (providers.real && result.simulado) throw new Error('Resposta simulada não permitida.');
-          if (!result.cache) putCache(companyId, product, r, result);
+          if (!result.cache) putCache(companyId, product, r, result, commercial);
         }
         delete item.resultado_cache;
-        Object.assign(item, structuredClone(result));
+        Object.assign(item, structuredClone(result), commercial ? { comercial: commercial } : {});
       } catch (err) {
         delete item.resultado_cache;
         const uncertain = err?.kind === 'incerto';
@@ -787,7 +1080,7 @@ export function createApp(options = {}) {
         item.erro = uncertain
           ? 'Não foi possível confirmar o resultado do fornecedor. Este bloco não será cobrado e não será repetido automaticamente.'
           : 'O fornecedor não entregou este resultado. Este bloco não será cobrado.';
-        const previous = cached(companyId, product, r);
+        const previous = cached(companyId, product, r, item.comercial ?? null);
         if (previous) item.anterior = { ...previous, desatualizado: true };
       }
       saveConsultation(c);
@@ -804,8 +1097,14 @@ export function createApp(options = {}) {
           const included = includedProtests(c.itens.serasa);
           if (included) {
             delete c.itens.protestos.resultado_cache;
+            if (c.contrato === 2) {
+              Object.assign(included, {
+                armazenamento_id: storage.resultId(companyId, c.id, 'protestos'),
+                consulta_origem: c.id, produto_origem: 'protestos',
+              });
+            }
             Object.assign(c.itens.protestos, included);
-            putCache(companyId, 'protestos', r, included);
+            putCache(companyId, 'protestos', r, included, c.itens.protestos.comercial ?? null);
             saveConsultation(c);
           } else if (c.itens.serasa.status === 'em_verificacao') {
             delete c.itens.protestos.resultado_cache;
@@ -831,6 +1130,16 @@ export function createApp(options = {}) {
       settle(c);
     } catch {
       console.error('Falha ao liquidar consulta; a reserva será recuperada na reinicialização.');
+      return;
+    }
+    if (c.contrato === 2) await persistStorage(companyId);
+  }
+
+  async function persistStorage(cid) {
+    try {
+      await storage.flush(cid);
+    } catch {
+      console.error('Falha ao gravar dados no Acesys; a fila será reenviada.');
     }
   }
 
@@ -896,6 +1205,13 @@ export function createApp(options = {}) {
       for (const row of all('SELECT id,empresa_id,orcamento_id,dados FROM consultas WHERE criado<?', cutoff)) {
         const c = vault.unpack(row.dados, 'consultas');
         if (c.status === 'em_processamento' || c.dados_excluidos) continue;
+        // Keep local data until every pending write to Acesys has completed.
+        if (c.contrato === 2) {
+          const jobs = all(`SELECT status FROM fila_acesys WHERE empresa_id=? AND status='pendente'
+            AND tipo IN ('resultado','estorno') AND referencia=?`, c.empresa_id, c.id);
+          const tracked = one('SELECT consulta_id FROM consultas_armazenamento WHERE consulta_id=?', c.id);
+          if (jobs.length || tracked) continue;
+        }
         const retained = {
           id: c.id, empresa_id: c.empresa_id, usuario_id: c.usuario_id,
           criado_em: c.criado_em, finalizado_em: c.finalizado_em,
@@ -914,6 +1230,23 @@ export function createApp(options = {}) {
           ...(c.estornada ? { estornada: true, estorno: c.estorno } : {}),
           ...(c.pago_legado_centavos ? { pago_legado_centavos: c.pago_legado_centavos } : {}),
         };
+        if (c.contrato === 2) {
+          retained.contrato = 2;
+          retained.orcamento_id = c.orcamento_id ?? row.orcamento_id;
+          retained.cadastro_id = c.cadastro_id;
+          retained.finalidade = c.finalidade;
+          retained.armazenamento = c.armazenamento;
+          for (const [p, i] of Object.entries(c.itens)) {
+            if (i.armazenamento_id) retained.itens[p].armazenamento_id = i.armazenamento_id;
+            if (i.anterior?.armazenamento_id) {
+              retained.itens[p].anterior = {
+                armazenamento_id: i.anterior.armazenamento_id,
+                consultado_em: i.anterior.consultado_em,
+                desatualizado: true,
+              };
+            }
+          }
+        }
         saveConsultation(retained);
         run('UPDATE orcamentos SET dados=? WHERE id=?', vault.pack({ expira_em: cutoff, dados_excluidos: true }, 'orcamentos'), row.orcamento_id);
         removed++;
@@ -941,6 +1274,7 @@ export function createApp(options = {}) {
     '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/gestao.js': ['gestao.js', 'text/javascript; charset=utf-8'],
+    '/acesys.js': ['acesys.js', 'text/javascript; charset=utf-8'],
   };
 
   async function handle(req, res) {
@@ -1089,6 +1423,154 @@ export function createApp(options = {}) {
         }
       };
 
+      if (globalMode && (path.startsWith('/api/v1/acesys/') || path.startsWith('/api/v1/armazenamento'))) {
+        const operator = isOperator(user);
+        const requireOperator = () => {
+          if (!operator) fail(403, 'SEM_PERMISSAO', 'Somente a equipe da Acesys pode realizar esta operação.');
+        };
+
+        if (method === 'GET' && path === '/api/v1/armazenamento') {
+          requireFinance();
+          const month = validMonth(url.searchParams.get('mes') ?? localMonth(now()));
+          let rows = null;
+          let error = null;
+          if (storage.configured(company)) {
+            try { rows = await storage.readMonth(company, month); }
+            catch { error = 'Não foi possível ler o consumo mensal no Acesys.'; }
+          }
+          if (rows && !operator) rows = rows.map(({ custo_centavos, ...r }) => r);
+          return send(200, { mes: month, ...storage.status(cid), itens: rows, erro: error });
+        }
+        if (method === 'POST' && path === '/api/v1/armazenamento/reenviar') {
+          if (!operator && !(user.perfil === 'administrador' && !user.cadastro_restrito)) {
+            fail(403, 'SEM_PERMISSAO', 'Somente o administrador pode repetir a gravação.');
+          }
+          storage.retry(cid);
+          await storage.flush(cid, { force: true });
+          accounts.audit(cid, user.id, 'armazenamento.reenvio');
+          return send(200, storage.status(cid));
+        }
+
+        requireOperator();
+        if (method === 'GET' && path === '/api/v1/acesys/painel') {
+          const month = validMonth(url.searchParams.get('mes') ?? localMonth(now()));
+          const g = global.at();
+          const items = global.localItems(month);
+          return send(200, {
+            mes: month,
+            configuracao: g ? {
+              versao: g.versao, vigente_desde: g.vigente_desde, ativo: g.ativo,
+              pagador: { nome: g.pagador.nome ?? 'Acesys' },
+              faturamento: g.faturamento,
+              ...(fiscalPeriod(g, now()) ? { vigencia_fiscal: fiscalPeriod(g, now()) } : {}),
+              produtos: g.produtos.map((p) => ({
+                produto: p.produto, nome: productName(p.produto),
+                ativo: Boolean(p.ativo && supportsProduct(p)),
+                suportado: supportsProduct(p),
+                fornecedor: p.fornecedor ?? null,
+                fornecedor_alternativo: p.fornecedor_alternativo ?? null,
+                custo_centavos: p.custo_centavos ?? null,
+                custo_alternativo_centavos: p.custo_alternativo_centavos ?? null,
+                fiscal: fiscalFor(g, p, now()),
+                preco_centavos: p.preco_centavos ?? null,
+                participacao_acesys_percentual: p.participacao_acesys_percentual ?? null,
+                franquia_mensal: p.franquia_mensal ?? 0,
+              })),
+            } : null,
+            agendadas: global.future().map((c) => ({ versao: c.versao, vigente_desde: c.vigente_desde })),
+            resumo: { itens: items, calculo: global.calculate(items, month) },
+            faturamento: global.overview(),
+            cobrancas_clientes: [...companies.values()].flatMap((co) =>
+              billing.overview(co.id, month).cobrancas
+                .filter((c) => c.local)
+                .map((c) => ({ ...c, empresa_id: co.id, empresa: co.nome }))),
+            empresas: [...companies.values()].map((co) => ({ id: co.id, nome: co.nome, armazenamento: storage.status(co.id) })),
+          });
+        }
+        if (method === 'POST' && path === '/api/v1/acesys/sincronizar') {
+          const result = await global.sync();
+          accounts.audit(cid, user.id, 'configuracao.sincronizacao');
+          return send(200, result);
+        }
+        if (method === 'POST' && path === '/api/v1/acesys/faturamento') {
+          const month = validMonth(body.mes);
+          const result = await global.prepare(month, {
+            final: body.reabrir === true || month < localMonth(now()),
+            reopen: body.reabrir === true,
+          });
+          await global.flush({ force: true });
+          accounts.audit(cid, user.id, 'faturamento.acesys', month);
+          return send(200, { ...result, status: global.monthRecord(month)?.status ?? result.status });
+        }
+        if (method === 'POST' && path === '/api/v1/acesys/reenviar') {
+          global.retry();
+          await global.flush({ force: true });
+          accounts.audit(cid, user.id, 'faturamento.acesys.reenvio');
+          return send(200, { ok: true });
+        }
+        if (method === 'POST' && path === '/api/v1/acesys/pagamentos') {
+          const target = body.empresa_id;
+          if (!companies.has(target)) fail(404, 'NAO_ENCONTRADO', 'Empresa não encontrada.');
+          let result;
+          if (body.acao === 'cancelar') {
+            result = billing.cancelLocalCharge(target, body.referencia, body.motivo || 'Cancelamento pela Acesys');
+          } else {
+            result = billing.confirmLocalPayment(target, body.referencia, body.pagamento_id);
+          }
+          accounts.audit(target, user.id, body.acao === 'cancelar' ? 'pagamento.local.cancelado' : 'pagamento.local.confirmado', body.referencia);
+          return send(200, result);
+        }
+        if (method === 'POST' && path === '/api/v1/acesys/estornos') {
+          const target = body.empresa_id ?? cid;
+          const result = await refundConsultation(target, body.consulta_id, body.motivo);
+          accounts.audit(target, user.id, 'consulta.estornada', body.consulta_id);
+          await persistStorage(target);
+          return send(200, result);
+        }
+        if (demo && method === 'POST' && path === '/api/v1/acesys/demo') {
+          if (env.PORTAL_ERP_URL && body.acao !== 'falha_armazenamento') {
+            fail(409, 'INTEGRACAO_ATIVA', 'O portal está integrado ao ERP AHR. Faça esta operação no ERP.');
+          }
+          if (body.acao === 'falha_armazenamento') {
+            storage.setDemoFailure(cid, body.ativo === true);
+            return send(200, storage.status(cid));
+          }
+          if (body.acao === 'configurar') {
+            const base = global.at() ?? demoGlobal();
+            const event = structuredClone(base);
+            event.evento_id = randomUUID();
+            event.versao = (global.latest()?.versao ?? 0) + 1;
+            event.vigente_desde = now();
+            if (body.produto !== undefined) {
+              const product = event.produtos.find((x) => x.produto === body.produto);
+              if (!product) fail(400, 'ENTRADA_INVALIDA', 'Produto inválido.');
+              if (typeof body.ativo === 'boolean') {
+                product.ativo = body.ativo;
+                if (body.ativo && !productComplete(product)) {
+                  product.fornecedor = product.fornecedor ?? 'getbyte';
+                  product.custo_centavos = product.custo_centavos ?? 0;
+                  product.preco_centavos = product.preco_centavos ?? PRODUCTS[product.produto]?.preco ?? 0;
+                  product.participacao_acesys_percentual = product.participacao_acesys_percentual ?? 15;
+                }
+              }
+              if (body.preco_centavos !== undefined) product.preco_centavos = body.preco_centavos;
+              if (body.participacao_acesys_percentual !== undefined) {
+                product.participacao_acesys_percentual = body.participacao_acesys_percentual;
+              }
+              delete product.valor_acesys_centavos;
+              delete product.valor_ahr_centavos;
+            } else if (typeof body.ativo === 'boolean') {
+              event.ativo = body.ativo;
+            } else {
+              fail(400, 'ENTRADA_INVALIDA', 'Informe a alteração simulada.');
+            }
+            return send(200, signedDemo(event));
+          }
+          fail(400, 'ENTRADA_INVALIDA', 'Ação de demonstração inválida.');
+        }
+        fail(404, 'NAO_ENCONTRADO', 'Recurso não encontrado.');
+      }
+
       if (method === 'GET' && path === '/api/v1/faturamento') {
         requireFinance();
         const data = billing.overview(cid, url.searchParams.get('mes') ?? localMonth(now()));
@@ -1134,7 +1616,7 @@ export function createApp(options = {}) {
         return send(200, { ok: true });
       }
 
-      if (demo && billing.enabled && method === 'POST' &&
+      if (demo && billing.enabled && (!globalMode || path !== '/api/v1/demo/cobranca') && method === 'POST' &&
           ['/api/v1/demo/cobranca', '/api/v1/demo/documentos', '/api/v1/demo/erp'].includes(path)) {
         fail(409, 'INTEGRACAO_ATIVA', 'O portal está integrado ao ERP AHR. Faça esta operação no ERP.');
       }
@@ -1142,6 +1624,11 @@ export function createApp(options = {}) {
       if (demo && method === 'POST' && path === '/api/v1/demo/cobranca') {
         requireFinance();
         const c = billing.getCharge(cid, body.referencia);
+        if (globalMode && c.local) {
+          if (body.acao === 'pagar') return send(200, billing.confirmLocalPayment(cid, c.id, randomUUID()));
+          if (body.acao === 'cancelar') return send(200, billing.cancelLocalCharge(cid, c.id, 'Cancelamento fictício'));
+          fail(400, 'ENTRADA_INVALIDA', 'Ação de demonstração indisponível para cobranças da Acesys.');
+        }
         let e;
         const common = { evento_id: randomUUID(), erp_cliente_id: company.erp_cliente_id };
         if (body.acao === 'pagar') {
@@ -1173,6 +1660,15 @@ export function createApp(options = {}) {
 
       if (demo && method === 'POST' && path === '/api/v1/demo/documentos') {
         requireFinance();
+        if (globalMode) {
+          if (!isOperator(user)) fail(403, 'SEM_PERMISSAO', 'Somente a equipe da Acesys pode simular alterações globais.');
+          const event = structuredClone(global.at() ?? demoGlobal());
+          Object.assign(event, {
+            evento_id: randomUUID(), versao: (global.latest()?.versao ?? 0) + 1,
+            vigente_desde: now(), permitir_nao_cadastrados: body.permitir === true,
+          });
+          return send(200, signedDemo(event));
+        }
         const latest = one('SELECT dados FROM configuracoes WHERE empresa_id=? ORDER BY versao DESC LIMIT 1', cid);
         const config = latest ? JSON.parse(latest.dados) : demoConfig(company);
         const e = {
@@ -1186,11 +1682,28 @@ export function createApp(options = {}) {
 
       if (method === 'GET' && path === '/api/v1/me') {
         const config = currentConfig(cid);
-        const future = all('SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde>? ORDER BY versao DESC', cid, now())
+        const future = globalMode ? global.future() :
+          all('SELECT dados FROM configuracoes WHERE empresa_id=? AND vigente_desde>? ORDER BY versao DESC', cid, now())
           .map((r) => JSON.parse(r.dados))
           .filter((c) => !config || c.versao > config.versao);
         const finance = financialAccess(user);
         let visibleConfig = config;
+        if (globalMode && config && !isOperator(user)) {
+          visibleConfig = {
+            ...config,
+            ...(config.vigencia_fiscal ? { vigencia_fiscal: {
+              inicio: config.vigencia_fiscal.inicio,
+              cbs_efetivo: config.vigencia_fiscal.cbs_efetivo,
+              cbs_percentual: config.vigencia_fiscal.cbs_percentual,
+              ibs_percentual: config.vigencia_fiscal.ibs_percentual,
+            } } : {}),
+            produtos: config.produtos.map(({ custo_centavos, custo_alternativo_centavos, participacao_acesys_percentual, fiscal, ...p }) => ({
+              ...p,
+              ...(fiscal ? { fiscal: Object.fromEntries(Object.entries(fiscal).filter(([k]) =>
+                !['credito_acesys_estimado_centavos', 'regime_ahr', 'regime_acesys'].includes(k))) } : {}),
+            })),
+          };
+        }
         if (config && !finance) {
           visibleConfig = {
             versao: config.versao, ativo: config.ativo, vigente_desde: config.vigente_desde,
@@ -1209,6 +1722,10 @@ export function createApp(options = {}) {
           empresa: { id: cid, nome: company.nome, fonte: company.fonte.tipo },
           demo,
           integracao_erp: billing.enabled,
+          ...(globalMode ? {
+            contrato: 2, operador_acesys: isOperator(user),
+            armazenamento: storage.status(cid),
+          } : {}),
           fornecedores: providers.real ? 'real' : 'simulado',
           acesso_financeiro: finance,
           configuracao: visibleConfig,
@@ -1216,12 +1733,21 @@ export function createApp(options = {}) {
           carteira: finance ? walletView(cid) : {
             restrita: true, modalidade: config?.faturamento.modalidade ?? null,
           },
-          produtos: Object.entries(PRODUCTS).map(([id, p]) => {
+          ...(globalMode ? { nomes_produtos: historicalProductNames() } : {}),
+          produtos: Object.entries(catalog).map(([id, p]) => {
             const configured = config?.produtos.find((x) => x.produto === id);
             return {
-              id, nome: p.nome, descricao: p.descricao, tipo: p.tipo ?? null,
-              credito: Boolean(p.credito),
-              liberado: Boolean(config?.ativo && configured && allowedProduct(id, user)),
+              id, nome: productName(id), descricao: p.descricao, tipo: p.tipo ?? null,
+              credito: Boolean(p.credito || (!productExists(id) && configured?.fiscal?.classificacao === 'credito')),
+              liberado: Boolean(config?.ativo && configured && permitted(id, user) &&
+                (!globalMode || storage.configured(company))),
+              ...(globalMode ? {
+                motivo_indisponivel: !config ? 'Aguardando configuração global do ERP AHR.'
+                  : !config.ativo ? 'Consultas suspensas no ERP AHR.'
+                  : !configured ? 'Serviço não configurado ou desativado.'
+                  : !storage.configured(company) ? 'Armazenamento no Acesys não configurado.'
+                  : !permitted(id, user) ? 'Seu usuário não tem permissão para esta consulta.' : null,
+              } : {}),
               preco_centavos: configured?.preco_centavos ?? null,
               franquia_restante: config?.franquias?.[id] ? billing.franchiseAvailable(cid, id, config) : 0,
             };
@@ -1285,15 +1811,31 @@ export function createApp(options = {}) {
         rateLimit(`busca:${user.id}`, options.searchLimit ?? 60);
         requireConfig(cid);
         const products = body.produtos;
-        if (!Array.isArray(products) || !products.length || products.length > Object.keys(PRODUCTS).length ||
-            new Set(products).size !== products.length || !products.every(productExists)) {
+        if (!Array.isArray(products) || !products.length || products.length > Object.keys(catalog).length ||
+            new Set(products).size !== products.length || !products.every((p) => knownProduct(p) ||
+              (globalMode && validProductCode(p) && global.at()?.produtos.some((x) => x.produto === p)))) {
           fail(400, 'ENTRADA_INVALIDA', 'Selecione ao menos uma consulta válida.');
+        }
+        for (const product of products) {
+          if (!knownProduct(product)) {
+            fail(403, 'SERVICO_INDISPONIVEL', `${productName(product)} não possui integração compatível no portal. Nenhum valor foi cobrado.`);
+          }
         }
         const modo = body.modo ?? 'usar_cache';
         if (!['usar_cache', 'atualizar'].includes(modo)) fail(400, 'ENTRADA_INVALIDA', 'Modo de consulta inválido.');
         const purposes = ['analise_credito', 'atualizacao_cadastral', 'execucao_contrato'];
         if (!purposes.includes(body.finalidade)) fail(400, 'ENTRADA_INVALIDA', 'Selecione a finalidade da consulta.');
         const r = await getRecord(company, body.cadastro_id, user);
+        if (globalMode) {
+          const initial = requireConfig(cid);
+          for (const product of products) {
+            if (!initial.produtos.some((x) => x.produto === product)) {
+              fail(403, 'SERVICO_INDISPONIVEL', `${productName(product)} não está configurado ou está desativado no ERP AHR.`);
+            }
+          }
+          await storage.check(company);
+          await preloadCache(company, products, r);
+        }
         const config = requireConfig(cid);
         const items = products.map((product) => {
           const p = checkProduct(product, r, config, user);
@@ -1303,6 +1845,7 @@ export function createApp(options = {}) {
             produto: product,
             origem_prevista: hit ? 'cache' : 'nova',
             preco_centavos: hit || franchise ? 0 : p.preco_centavos,
+            ...(globalMode ? { comercial: commercialSnapshot(config, p) } : {}),
             ...(franchise ? { franquia: true } : {}),
             ...(hit ? { consultado_em: hit.consultado_em } : {}),
           };
@@ -1312,6 +1855,7 @@ export function createApp(options = {}) {
           cadastro_id: body.cadastro_id,
           fingerprint: fingerprint(r),
           versao_configuracao: config.versao,
+          ...(globalMode ? { contrato: 2 } : {}),
           modalidade: config.faturamento.modalidade,
           modo,
           finalidade: body.finalidade,
@@ -1323,9 +1867,16 @@ export function createApp(options = {}) {
           const old = vault.unpack(row.dados, 'orcamentos');
           if (!old.expira_em || old.expira_em < now()) run('DELETE FROM orcamentos WHERE id=?', row.id);
         }
+        if (globalMode) await storage.saveQuote(company, quote);
         run('INSERT INTO orcamentos(id,empresa_id,usuario_id,dados) VALUES(?,?,?,?)',
           quote.orcamento_id, cid, user.id, vault.pack(quote, 'orcamentos'));
         const { fingerprint: _, ...visible } = quote;
+        if (globalMode) {
+          visible.itens = visible.itens.map(({ comercial, ...item }) => ({
+            ...item,
+            ...(isOperator(user) ? { comercial } : {}),
+          }));
+        }
         return send(201, {
           ...visible,
           ...(financialAccess(user) ? { saldo_disponivel_centavos: available(cid, config) } : {}),
@@ -1364,7 +1915,18 @@ export function createApp(options = {}) {
         const quote = vault.unpack(row.dados, 'orcamentos');
         if (Date.parse(quote.expira_em) <= Date.parse(now())) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
         requireConfig(cid);
+        if (globalMode && quote.contrato !== 2) fail(409, 'CONFIGURACAO_ALTERADA', 'As condições de faturamento mudaram. Gere um novo orçamento.');
         const r = await getRecord(company, quote.cadastro_id, user);
+        if (globalMode) {
+          try {
+            await storage.check(company);
+            await preloadCache(company, quote.itens.map((i) => i.produto), r);
+          } catch (err) {
+            const repeated = existing();
+            if (repeated) return respond(repeated);
+            throw err;
+          }
+        }
 
         const c = transaction(() => {
           const repeated = existing();
@@ -1372,11 +1934,14 @@ export function createApp(options = {}) {
           const config = requireConfig(cid);
           if (Date.parse(quote.expira_em) <= Date.parse(now())) fail(409, 'ORCAMENTO_EXPIRADO', 'O orçamento expirou. Gere um novo orçamento.');
           if (fingerprint(r) !== quote.fingerprint) fail(409, 'CADASTRO_ALTERADO', 'O cadastro mudou no Acesys. Busque novamente e gere outro orçamento.');
-          if (config.versao !== quote.versao_configuracao) fail(409, 'CONFIGURACAO_ALTERADA', 'As condições de faturamento mudaram. Gere um novo orçamento.');
+          if (config.versao !== quote.versao_configuracao ||
+              (globalMode && config.faturamento.modalidade !== quote.modalidade)) {
+            fail(409, 'CONFIGURACAO_ALTERADA', 'As condições de faturamento mudaram. Gere um novo orçamento.');
+          }
 
           const items = {};
           for (const q of quote.itens) {
-            checkProduct(q.produto, r, config, user);
+            const currentProduct = checkProduct(q.produto, r, config, user);
             const hit = quote.modo === 'usar_cache' ? cached(cid, q.produto, r) : null;
             if (q.origem_prevista === 'cache' && !hit) {
               fail(409, 'ORCAMENTO_EXPIRADO', 'Um resultado armazenado expirou. Gere um novo orçamento.');
@@ -1390,13 +1955,23 @@ export function createApp(options = {}) {
               cache: Boolean(hit),
               ...(!hit && q.franquia ? { franquia: true } : {}),
               ...(hit ? { resultado_cache: hit } : {}),
+              ...(globalMode ? {
+                comercial: {
+                  ...q.comercial,
+                  ...(currentProduct.fiscal ? { fiscal: structuredClone(currentProduct.fiscal) } : {}),
+                },
+              } : {}),
+              ...(globalMode && !productExists(q.produto) ? {
+                acesso_restrito: Boolean(catalog[q.produto].credito || currentProduct.fiscal?.classificacao === 'credito'),
+              } : {}),
             };
           }
           const total = Object.values(items).reduce((s, i) => s + i.preco_centavos, 0);
           if (total > 0 && billing.adjustments(cid).divida > 0) {
             fail(402, 'CARTEIRA_BLOQUEADA', 'Há uma dívida decorrente de estorno. Regularize-a para realizar novas consultas pagas.');
           }
-          if (available(cid, config) < total) fail(402, 'SALDO_INSUFICIENTE', 'Saldo ou limite de crédito insuficiente para esta consulta.');
+          const funds = available(cid, config);
+          if (funds !== null && funds < total) fail(402, 'SALDO_INSUFICIENTE', 'Saldo ou limite de crédito insuficiente para esta consulta.');
           const freshUser = accounts.extras(user.id);
           if (!freshUser.ativo) fail(403, 'SEM_PERMISSAO', 'Usuário desativado.');
           for (const [limit, usage, code, label] of [
@@ -1415,7 +1990,7 @@ export function createApp(options = {}) {
           for (const item of Object.values(items)) {
             const p = config.produtos.find((x) => x.produto === item.produto);
             if (p.limite_mensal_centavos != null && (usage.products[item.produto] ?? 0) + item.preco_centavos > p.limite_mensal_centavos) {
-              fail(402, 'LIMITE_MENSAL', `Esta consulta excede o limite mensal de ${PRODUCTS[item.produto].nome}.`);
+              fail(402, 'LIMITE_MENSAL', `Esta consulta excede o limite mensal de ${productName(item.produto)}.`);
             }
           }
           const modalidade = config.faturamento.modalidade;
@@ -1426,6 +2001,15 @@ export function createApp(options = {}) {
           }
           const consultation = {
             id: randomUUID(), empresa_id: cid, usuario_id: user.id,
+            ...(globalMode ? {
+              contrato: 2, orcamento_id: quote.orcamento_id,
+              registro_acesys: {
+                fonte: r.fonte == null ? null : String(r.fonte).slice(0, 100),
+                numero: r.numero == null ? null : String(r.numero).slice(0, 100),
+                filial: r.filial == null ? null : String(r.filial).slice(0, 100),
+                documento: r.documento == null ? null : normalizeDocument(r.documento),
+              },
+            } : {}),
             usuario: user.nome, cadastro_id: quote.cadastro_id,
             cadastro: publicRecord(r, user),
             criado_em: now(), status: 'em_processamento',
@@ -1438,6 +2022,7 @@ export function createApp(options = {}) {
           run('INSERT INTO consultas(id,empresa_id,usuario_id,orcamento_id,chave,criado,dados) VALUES(?,?,?,?,?,?,?)',
             consultation.id, cid, user.id, quote.orcamento_id, key, consultation.criado_em, vault.pack(consultation, 'consultas'));
           if (total) ledger(cid, 'reserva', total, modalidade, consultation.id, 'Reserva para consulta');
+          if (globalMode) billing.initialize(cid);
           accounts.audit(cid, user.id, 'consulta.criada', consultation.id);
           return { consultation };
         });
@@ -1454,9 +2039,20 @@ export function createApp(options = {}) {
         const rows = all('SELECT dados FROM consultas WHERE empresa_id=? ORDER BY criado DESC, rowid DESC', cid);
         const visible = rows.map((r) => vault.unpack(r.dados, 'consultas')).filter((c) => canView(c, user));
         const start = (page - 1) * 20;
+        const selected = visible.slice(start, start + 20);
+        const archived = selected.filter((c) => c.dados_excluidos && c.contrato === 2 && c.orcamento_id);
+        const saved = archived.length ? await storage.readConsultationRecords(company, archived) : new Map();
         return send(200, {
-          consultas: visible.slice(start, start + 20).map((c) => {
+          consultas: selected.map((c) => {
             const v = consultationView(c, user);
+            const record = saved.get(c.id);
+            if (record?.cadastro) {
+              v.cadastro = {
+                nome: record.cadastro.nome ?? '',
+                documento: record.cadastro.documento ? displayDocument(normalizeDocument(record.cadastro.documento)) : '',
+                numero: record.cadastro.numero ?? '',
+              };
+            }
             return {
               id: v.id, criado_em: v.criado_em, status: v.status,
               cadastro: { nome: v.cadastro.nome, documento: v.cadastro.documento, numero: v.cadastro.numero },
@@ -1475,7 +2071,7 @@ export function createApp(options = {}) {
         const c = row ? vault.unpack(row.dados, 'consultas') : null;
         if (!c || !canView(c, user)) fail(404, 'NAO_ENCONTRADO', 'Consulta não encontrada.');
         if (c.status !== 'em_processamento') accounts.audit(cid, user.id, 'consulta.visualizada', c.id);
-        const v = consultationView(c, user);
+        const v = consultationView(await hydrate(c), user);
         for (const item of Object.values(v.itens)) delete item.resultado_cache;
         return send(200, v);
       }
@@ -1494,6 +2090,20 @@ export function createApp(options = {}) {
       if (demo && method === 'POST' && path === '/api/v1/demo/erp') {
         if (!financialAccess(user)) fail(403, 'SEM_PERMISSAO', 'Seu usuário não pode simular alterações do ERP.');
         let event;
+        if (globalMode) {
+          if (body.acao === 'creditar') {
+            const config = requireConfig(cid);
+            if (config.faturamento.modalidade === 'pos_pago') {
+              fail(409, 'MODALIDADE_INVALIDA', 'Registre o pagamento de uma cobrança pós-paga no painel da Acesys.');
+            }
+            const result = transaction(() => {
+              const charge = billing.requestTopup(cid, user, { valor_centavos: 5000 }, randomUUID());
+              return billing.confirmLocalPayment(cid, charge.id, randomUUID());
+            });
+            return send(200, result);
+          }
+          fail(400, 'ENTRADA_INVALIDA', 'Use o painel da Acesys para simular alterações da configuração global.');
+        }
         if (body.acao === 'creditar') {
           const w = wallet(cid);
           const config = currentConfig(cid);
@@ -1553,16 +2163,19 @@ export function createApp(options = {}) {
     }
   }
 
-  const server = http.createServer((req, res) => { void handle(req, res); });
+  const server = http.createServer((req, res) => { void requestCache.run(new Map(), () => handle(req, res)); });
   server.requestTimeout = 30_000;
   server.headersTimeout = 15_000;
 
   let timer = null;
   let maintenanceRunning = false;
   let lastRetention = 0;
+  let lastSync = 0;
+  let maintenanceTask = null;
   async function maintenance() {
     if (maintenanceRunning) return;
     maintenanceRunning = true;
+    maintenanceTask = (async () => {
     try {
       billing.tick();
       if (Date.now() - lastRetention >= 3600_000) {
@@ -1570,15 +2183,41 @@ export function createApp(options = {}) {
         lastRetention = Date.now();
       }
       await billing.flush();
+      if (globalMode) {
+        if (Date.now() - lastSync >= 60_000) {
+          lastSync = Date.now();
+          await global.sync();
+        }
+        await storage.flush();
+        await global.tick();
+      }
     } catch (err) {
       console.error('Falha na manutenção do portal:', err?.name ?? 'Error');
     } finally {
       maintenanceRunning = false;
     }
+    })();
+    await maintenanceTask;
+  }
+
+  async function refundConsultation(cid, consultationId, motivo) {
+    if (!companies.has(cid)) fail(404, 'NAO_ENCONTRADO', 'Empresa não encontrada.');
+    const c = readConsultation(cid, consultationId);
+    if (!c) fail(404, 'NAO_ENCONTRADO', 'Consulta não encontrada nesta empresa.');
+    if (!c.estornada && !(c.cobranca?.cobrado_centavos > 0)) {
+      fail(409, 'SEM_COBRANCA', 'Esta consulta não teve valor cobrado.');
+    }
+    const consumption = c.contrato === 2 && !c.estornada && c.status !== 'em_processamento'
+      ? await storage.readConsumption(companies.get(cid), c) : null;
+    return transaction(() => billing.refundConsultation(cid, {
+      evento_id: randomUUID(), tipo: 'consulta.estornada',
+      erp_cliente_id: wallet(cid).erp_cliente_id,
+      consulta_id: consultationId, motivo,
+    }, consumption));
   }
 
   return {
-    server, db, createUser, billing, retention,
+    server, db, createUser, billing, retention, global, storage, refundConsultation,
     startBackground() {
       if (timer) return;
       void maintenance();
@@ -1600,6 +2239,7 @@ export function createApp(options = {}) {
     async idle() {
       await Promise.all([...pending]);
       await Promise.all([...deliveries]);
+      await storage.idle();
     },
     async close() {
       if (timer) clearInterval(timer);
@@ -1612,6 +2252,9 @@ export function createApp(options = {}) {
       }
       await Promise.all([...pending]);
       await Promise.all([...deliveries]);
+      if (maintenanceTask) await maintenanceTask;
+      await global.close();
+      await storage.close();
       await billing.close();
       db.close();
     },

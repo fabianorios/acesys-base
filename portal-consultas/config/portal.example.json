@@ -3,7 +3,6 @@
     {
       "id": "empresa-exemplo",
       "nome": "Empresa Exemplo",
-      "erp_cliente_id": "0b8e6c1a-3f4d-4a2b-8c7d-9e0f1a2b3c4d",
       "fonte": {
         "tipo": "firebird",
         "conexao": {
@@ -13,6 +12,10 @@
           "usuario_env": "PORTAL_FB_EXEMPLO_USER",
           "senha_env": "PORTAL_FB_EXEMPLO_PASSWORD",
           "encoding": "WIN1252"
+        },
+        "armazenamento": {
+          "usuario_env": "PORTAL_FB_EXEMPLO_WRITE_USER",
+          "senha_env": "PORTAL_FB_EXEMPLO_WRITE_PASSWORD"
         },
         "mapeamento": {
           "versao": 1,
@@ -68,6 +71,11 @@
             }
           ]
         }
+      },
+      "cobranca_local": {
+        "modalidade": "pos_pago",
+        "meio": "pix",
+        "dia_vencimento": 10
       }
     }
   ]

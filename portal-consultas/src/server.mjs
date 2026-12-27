@@ -46,7 +46,8 @@ async function main() {
     }
   }
   const dbPath = resolve(process.env.PORTAL_DB ?? join(portalDir, 'data', demo ? 'demo.sqlite' : 'portal.sqlite'));
-  const maintenanceCommand = ['criar-usuario', 'gravar-segredo', 'remover-segredo', 'retencao'].includes(args[0]);
+  const financialCommands = ['confirmar-pagamento', 'estornar-consulta', 'fechar-mes', 'reenviar-acesys'];
+  const maintenanceCommand = ['criar-usuario', 'gravar-segredo', 'remover-segredo', 'retencao', ...financialCommands].includes(args[0]);
   let database;
   if (process.env.PORTAL_DATABASE_URL) {
     const { PostgresDatabase, initializePostgres } = await import('./postgres.mjs');
@@ -78,6 +79,36 @@ async function main() {
       }
       app.createUser({ email, empresa_id, perfil, senha });
       console.log('Usuário criado.');
+    } finally {
+      await app.close();
+    }
+    return;
+  }
+
+  if (financialCommands.includes(args[0])) {
+    try {
+      let result;
+      if (args[0] === 'confirmar-pagamento') {
+        const [, empresa, cobranca, pagamento] = args;
+        if (!empresa || !cobranca || !pagamento) throw new Error('Uso: node src/server.mjs confirmar-pagamento EMPRESA COBRANCA_ID PAGAMENTO_ID.');
+        result = app.billing.confirmLocalPayment(empresa, cobranca, pagamento);
+      } else if (args[0] === 'estornar-consulta') {
+        const [, empresa, consulta, ...motivo] = args;
+        if (!empresa || !consulta || !motivo.length) throw new Error('Uso: node src/server.mjs estornar-consulta EMPRESA CONSULTA_ID MOTIVO.');
+        result = await app.refundConsultation(empresa, consulta, motivo.join(' '));
+        await app.storage.flush(empresa);
+      } else if (args[0] === 'fechar-mes') {
+        if (!args[1]) throw new Error('Uso: node src/server.mjs fechar-mes AAAA-MM.');
+        result = await app.global.prepare(args[1], { final: true });
+        await app.global.flush({ force: true });
+        result = { ...result, status: app.global.monthRecord(args[1])?.status };
+      } else {
+        await app.storage.flush(null, { force: true });
+        app.global.retry();
+        await app.global.flush({ force: true });
+        result = { ok: true };
+      }
+      console.log(JSON.stringify(result));
     } finally {
       await app.close();
     }

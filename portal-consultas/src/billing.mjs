@@ -71,7 +71,8 @@ export function createBilling(ctx) {
   const erpUrl = env.PORTAL_ERP_URL ? String(env.PORTAL_ERP_URL).replace(/\/+$/, '') : null;
   const enabled = Boolean(erpUrl);
   const simulated = demo && !enabled;
-  const active = enabled || simulated;
+  const local = ctx.local === true;
+  const active = enabled || simulated || local;
   const outboundSecret = env.PORTAL_TO_ERP_SECRET || ctx.erpSecret;
   if (erpUrl) {
     let u;
@@ -147,7 +148,7 @@ export function createBilling(ctx) {
   }
 
   function enqueue(cid, event, key = event.evento_id) {
-    if (!enabled) return null;
+    if (!enabled || local) return null;
     const previous = one('SELECT id FROM saida_erp WHERE chave=?', key);
     if (previous) return previous.id;
     run(`INSERT INTO saida_erp(id,empresa_id,chave,dados,status,tentativas,proxima,criado)
@@ -201,13 +202,14 @@ export function createBilling(ctx) {
           return view(c);
         }
       }
-      if (meio !== config.faturamento.meio) {
+      if (!local && meio !== config.faturamento.meio) {
         fail(409, 'MEIO_PAGAMENTO_INVALIDO', 'Use o meio de pagamento definido no cadastro da empresa no ERP AHR.');
       }
       const c = {
         id: randomUUID(), empresa_id: cid, tipo: 'recarga', status: 'solicitada',
         criado_em: now(), valor_centavos: body.valor_centavos, meio,
         modalidade: 'pre_pago', pago_centavos: 0, estornado_centavos: 0,
+        ...(local ? { local: true } : {}),
       };
       saveCharge(c, true);
       if (dedupe) putRecord(cid, 'recarga_idempotencia', dedupe, { id: c.id });
@@ -226,6 +228,11 @@ export function createBilling(ctx) {
       valor_centavos: c.valor_centavos, meio: c.meio, modalidade: c.modalidade,
       pago_centavos: c.pago_centavos ?? 0, estornado_centavos: c.estornado_centavos ?? 0,
       emissao: c.emissao ?? null,
+      ...(c.local ? {
+        local: true,
+        instrucoes: env.PORTAL_ACESYS_INSTRUCOES_PAGAMENTO ||
+          'A Acesys entrará em contato para informar como realizar o pagamento.',
+      } : {}),
     };
     if (c.tipo === 'fechamento') {
       Object.assign(out, {
@@ -447,7 +454,7 @@ export function createBilling(ctx) {
     return { status: 'aplicado', estorno_id: e.estorno_id, divida_centavos: adjustments(cid).divida };
   }
 
-  function consultationRefund(cid, e) {
+  function consultationRefund(cid, e, consumption = null) {
     onlyKeys(e, [...baseKeys, 'consulta_id', 'motivo'], 'Estorno de consulta');
     check(validString(e.consulta_id, 120) && validString(e.motivo, 1000));
     const c = readConsultation(cid, e.consulta_id);
@@ -466,7 +473,13 @@ export function createBilling(ctx) {
       destination = 'exclusao_fechamento';
     } else {
       const closing = getCharge(cid, c.fechamento_id);
-      if (closing.status === 'paga') {
+      if (closing.status === 'paga' && local && currentConfig(cid)?.contrato === 2) {
+        const paid = Math.min(amount, c.pago_legado_centavos ?? 0);
+        const a = adjustments(cid);
+        setAdjustments(cid, { divida: a.divida, credito: a.credito + amount - paid });
+        creditPrepaid(cid, paid);
+        destination = 'proximo_fechamento';
+      } else if (closing.status === 'paga') {
         creditPrepaid(cid, amount);
       } else {
         const paid = Math.min(amount, c.pago_legado_centavos ?? 0);
@@ -478,9 +491,11 @@ export function createBilling(ctx) {
     }
     c.estornada = true;
     c.estorno = { valor_centavos: amount, criado_em: now(), destino: destination };
+    ctx.onConsultationRefund?.(c, e.motivo, consumption);
     writeConsultation(c);
     putRecord(cid, 'estorno_consulta', c.id, { valor_centavos: amount, destino: destination });
-    if (amount) ledger(cid, 'estorno_consulta', amount, c.modalidade, c.id, 'Estorno de consulta informado pelo ERP AHR');
+    if (amount) ledger(cid, 'estorno_consulta', amount, c.modalidade, c.id,
+      c.contrato === 2 ? 'Estorno de consulta realizado pela Acesys' : 'Estorno de consulta informado pelo ERP AHR');
     return { status: 'aplicado', consulta_id: c.id, valor_centavos: amount, destino: destination };
   }
 
@@ -695,6 +710,7 @@ export function createBilling(ctx) {
       mensalidade_centavos: mensalidade, credito_centavos: credito,
       valor_centavos: total, pago_centavos: 0, estornado_centavos: 0,
       versao_configuracao: config.versao,
+      ...(local ? { local: true } : {}),
     };
     saveCharge(c, true);
     for (const consultation of eligible) {
@@ -781,6 +797,7 @@ export function createBilling(ctx) {
 
   function sendSummary(cid, month, automatic = false) {
     validMonth(month);
+    if (local) fail(410, 'INTEGRACAO_ANTERIOR', 'O envio de consumo por empresa foi substituído pelo resumo mensal agregado da Acesys.');
     if (!enabled) fail(503, 'INTEGRACAO_DESATIVADA', 'A integração de cobrança com o ERP AHR não está habilitada.');
     return transaction(() => {
       const e = event(cid, 'consumo.resumo', summary(cid, month));
@@ -856,7 +873,7 @@ export function createBilling(ctx) {
             if (!cycle || cycle.fim > now()) break;
             closeCycle(cid, cycle);
           }
-          if (enabled) {
+          if (enabled && !local) {
             const start = ensureStart(cid);
             const previous = addMonths(localMonth(now()), -1);
             let month = localMonth(start);
@@ -876,7 +893,7 @@ export function createBilling(ctx) {
   }
 
   async function flush({ force = false } = {}) {
-    if (!enabled || closed) return;
+    if (!enabled || closed || local) return;
     if (flushing) return flushing;
     flushing = (async () => {
       const rows = all(`SELECT * FROM saida_erp WHERE status='pendente' ${force ? '' : 'AND proxima<=?'} ORDER BY criado, id LIMIT 100`,
@@ -930,7 +947,7 @@ export function createBilling(ctx) {
     const a = adjustments(cid);
     const config = currentConfig(cid);
     return {
-      integracao: enabled ? 'ativa' : simulated ? 'demonstracao' : 'desativada',
+      integracao: local ? 'acesys' : enabled ? 'ativa' : simulated ? 'demonstracao' : 'desativada',
       cobrancas: charges(cid).filter((c) => c.status !== 'sem_cobranca').map(view),
       notas_fiscais: all('SELECT id,referencia,numero,valor,criado FROM notas_fiscais WHERE empresa_id=? ORDER BY criado DESC', cid)
         .map((n) => {
@@ -949,11 +966,46 @@ export function createBilling(ctx) {
         total, utilizadas: franchiseUsed(cid, p), restantes: franchiseAvailable(cid, p, config),
       }])),
       alertas: alerts(cid),
-      envios_pendentes: all("SELECT id,status,tentativas,erro,criado FROM saida_erp WHERE empresa_id=? AND status<>'enviado' ORDER BY criado", cid),
+      envios_pendentes: all("SELECT id,status,tentativas,erro,criado FROM saida_erp WHERE empresa_id=? AND status NOT IN ('enviado','cancelado') ORDER BY criado", cid),
     };
   }
 
+  function confirmLocalPayment(cid, reference, paymentId) {
+    if (!local) throw new Error('Pagamento local indisponível neste modo.');
+    check(validString(paymentId, 120), 'Informe uma referência única para o pagamento.');
+    return transaction(() => {
+      const c = getCharge(cid, reference);
+      if (!c.local) fail(409, 'COBRANCA_INVALIDA', 'Esta cobrança pertence à integração anterior com o ERP AHR.');
+      const previous = one('SELECT dados FROM pagamentos WHERE empresa_id=? AND pagamento_id=?', cid, paymentId);
+      if (previous) {
+        if (JSON.parse(previous.dados).referencia === reference) return { status: 'duplicado', cobranca: view(c) };
+        fail(409, 'PAGAMENTO_CONFLITANTE', 'Esta referência de pagamento já foi utilizada.');
+      }
+      const result = payment(cid, {
+        evento_id: randomUUID(), tipo: 'pagamento.confirmado',
+        erp_cliente_id: wallet(cid).erp_cliente_id,
+        pagamento_id: paymentId, valor_pago_centavos: remaining(c),
+        modalidade: c.modalidade, referencia: c.id,
+      });
+      run("UPDATE lancamentos SET descricao=? WHERE id=(SELECT MAX(id) FROM lancamentos WHERE empresa_id=?)",
+        'Pagamento recebido pela Acesys', cid);
+      return { ...result, cobranca: view(getCharge(cid, reference)) };
+    });
+  }
+
+  function cancelLocalCharge(cid, reference, motivo) {
+    return transaction(() => {
+      const c = getCharge(cid, reference);
+      if (!c.local) fail(409, 'COBRANCA_INVALIDA', 'Esta cobrança pertence à integração anterior com o ERP AHR.');
+      return receive(cid, {
+        evento_id: randomUUID(), tipo: 'cobranca.cancelada',
+        erp_cliente_id: wallet(cid).erp_cliente_id, referencia: reference, motivo,
+      });
+    });
+  }
+
   return {
+    confirmLocalPayment, cancelLocalCharge, refundConsultation: consultationRefund,
     enabled, simulated, active, initialize, requestTopup, getCharge, view, receive, reconcile,
     summary, sendSummary, manualClose, tick, flush, retry, overview, adjustments,
     franchiseAvailable, franchiseUsed, alerts, contractWallet,
