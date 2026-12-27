@@ -42,30 +42,23 @@ Cada empresa tem sua própria conexão. Não é necessário vincular cada empres
 ### Armazenar resultados e consumo no Acesys
 
 1. Faça backup do banco Firebird e execute o procedimento primeiro em homologação.
-2. Execute [`sql/acesys-consultas-diagnostico.sql`](sql/acesys-consultas-diagnostico.sql) como administrador. Esse arquivo somente consulta a versão do Firebird, os usuários existentes, as tabelas e as permissões. Edite uma cópia de [`sql/acesys-consultas-firebird.sql`](sql/acesys-consultas-firebird.sql), preenchendo somente a seção 0: o usuário de leitura existente em `LEITURA`, a senha de `PORTAL_RW` em `SENHA` e o identificador da instalação em `VALOR_ID`.
-3. Como administrador do banco, execute o arquivo inteiro em cada instalação do Acesys:
+2. Edite uma cópia de [`sql/acesys-consultas-firebird.sql`](sql/acesys-consultas-firebird.sql) e preencha somente a seção **EDITE AQUI**: senha do usuário de leitura `PORTAL_RO`, senha do usuário de gravação `PORTAL_RW` e identificador da empresa. Em `CADASTROS`, informe opcionalmente as tabelas ou views de clientes e fornecedores que o usuário de leitura poderá consultar.
+3. Na ferramenta gráfica do Windows, conecte como administrador usando UTF-8 e execute o arquivo inteiro no executor de scripts. Se a ferramenta executar apenas um comando por vez, selecione o bloco de `EXECUTE BLOCK` até o `END` anterior à segunda linha `SET TERM`, sem incluir o `^`, e execute a seleção como um único comando. Confira se aparece `INSTALACAO CONCLUIDA` e apague a cópia que contém as senhas.
+
+   O script cria os dois usuários se eles não existirem e preserva os usuários existentes e suas senhas. O administrador executa somente a instalação; o portal usa os dois usuários restritos.
+
+   Se ocorrer um erro, corrija a causa e execute novamente o mesmo arquivo. Ele cria somente o que falta e preserva os dados. [`sql/acesys-consultas-diagnostico.sql`](sql/acesys-consultas-diagnostico.sql) contém consultas opcionais de conferência.
+
+   Também é possível executar pelo `isql`:
 
    ```bash
    isql-fb -b -user SYSDBA -fetch_password /caminho/senha-admin -ch UTF8 localhost:/caminho/acesys.fdb -i acesys-consultas-firebird.sql
    ```
 
-   No Windows, use o PowerShell e ajuste a pasta para a versão instalada do Firebird:
-
-   ```powershell
-   $env:FIREBIRD = "C:\Program Files\Firebird\Firebird_3_0"
-   $env:FIREBIRD_MSG = "$env:FIREBIRD\firebird.msg"
-   & "$env:FIREBIRD\isql.exe" -b -user SYSDBA -ch UTF8 localhost:C:\Acesys\BD\acesys.fdb -i C:\temp\acesys-consultas-firebird.sql
-   ```
-
-   Em uma ferramenta gráfica, conecte como administrador usando UTF-8 e execute o arquivo inteiro no executor de scripts, com suporte a `SET TERM`. Se a ferramenta não executar esse tipo de script, use o `isql`. Cada bloco confirma suas próprias alterações, e o arquivo de instalação não contém comandos `COMMIT`, `ROLLBACK` ou `SET TRANSACTION` ativos.
-
-   Confira se o resultado mostra `INSTALACAO CONCLUIDA`. Apague a cópia que contém a senha depois da execução.
-
-   Se ocorrer um erro, feche a conexão, execute o diagnóstico e corrija a causa. Depois execute novamente o arquivo inteiro. O mesmo arquivo serve para instalação, recuperação e atualização: cria somente os objetos que faltam e preserva os dados e a senha de um `PORTAL_RW` existente. Não apague tabelas já criadas. Se encontrar uma estrutura incompatível, como a versão antiga com JSON criptografado, o script para antes de alterar as tabelas.
 4. Configure `fonte.armazenamento` de cada empresa, como em [`config/portal.example.json`](config/portal.example.json), e defina as credenciais separadas no ambiente.
 5. Inicie o portal. Antes de gerar um orçamento e antes de confirmar uma consulta, ele verifica a conexão, as tabelas, a identidade da instalação e as permissões.
 
-O script cria `PORTAL_INSTALACAO`, `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. `PORTAL_INSTALACAO` identifica a instalação, e os dois usuários do portal recebem somente `SELECT` nessa tabela. Se o portal já usa outra tabela ou view de identidade, informe os nomes dela em `TABELA_ID` e `COLUNA_ID`, na seção 0. Os valores devem corresponder a `fonte.mapeamento.identidade` na configuração do portal. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
+O script cria `PORTAL_INSTALACAO`, `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. `PORTAL_INSTALACAO` identifica a instalação, e os dois usuários do portal recebem somente `SELECT` nessa tabela. Configure `fonte.mapeamento.identidade` no portal com a tabela `PORTAL_INSTALACAO`, a coluna `EMPRESA_ID` e o mesmo identificador informado no script. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
 
 Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. `PORTAL_CONSUMO_DETALHADO` guarda uma linha por consulta, tipo e fornecedor, e linhas separadas para os estornos. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
 
