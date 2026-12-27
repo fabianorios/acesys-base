@@ -57,6 +57,8 @@ Cada empresa tem sua própria conexão. Não é necessário vincular cada empres
    & "$env:FIREBIRD\isql.exe" -b -user SYSDBA -ch UTF8 localhost:C:\Acesys\BD\acesys.fdb -i C:\temp\acesys-consultas-firebird.sql
    ```
 
+   Em uma ferramenta gráfica, conecte como administrador usando UTF-8 e execute o arquivo inteiro no executor de scripts, com suporte a `SET TERM`. Se a ferramenta não executar esse tipo de script, use o `isql`. Cada bloco confirma suas próprias alterações, e o arquivo de instalação não contém comandos `COMMIT`, `ROLLBACK` ou `SET TRANSACTION` ativos.
+
    Confira se o resultado mostra `INSTALACAO CONCLUIDA`. Apague a cópia que contém a senha depois da execução.
 
    Se ocorrer um erro, feche a conexão, execute o diagnóstico e corrija a causa. Depois execute novamente o arquivo inteiro. O mesmo arquivo serve para instalação, recuperação e atualização: cria somente os objetos que faltam e preserva os dados e a senha de um `PORTAL_RW` existente. Não apague tabelas já criadas. Se encontrar uma estrutura incompatível, como a versão antiga com JSON criptografado, o script para antes de alterar as tabelas.

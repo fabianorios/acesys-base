@@ -182,6 +182,93 @@ test('Firebird real: diagnóstico, instalação e recuperação do script SQL', 
     assert.equal((await query(custom, 'SELECT CODIGO FROM VW_EMPRESA_REAL', writer, "Senha'Teste123"))[0].CODIGO, 42);
   });
 
+  await t.test('executa como ferramenta gráfica em banco novo e parcial', async () => {
+    function statements(script) {
+      const active = script.split('/*')[0];
+      const result = [];
+      let terminator = ';';
+      let buffer = '';
+      for (const line of active.split(/\r?\n/)) {
+        if (!buffer.trim() && (!line.trim() || line.trim().startsWith('--'))) continue;
+        const term = line.match(/^SET TERM (\S+) (\S+)\s*$/);
+        if (term) {
+          assert.equal(buffer.trim(), '');
+          terminator = term[1];
+          continue;
+        }
+        buffer += line + '\n';
+        if (buffer.trimEnd().endsWith(terminator)) {
+          const sql = buffer.trimEnd().slice(0, -terminator.length).trim();
+          buffer = '';
+          if (/^SET NAMES /i.test(sql)) continue; // A conexão da ferramenta já usa UTF-8.
+          assert.doesNotMatch(sql, /^(COMMIT|ROLLBACK|SET\s+TRANSACTION)\b/i);
+          result.push(sql);
+        }
+      }
+      assert.equal(buffer.trim(), '');
+      return result;
+    }
+
+    async function gui(database, script, isolation) {
+      const c = await Firebird.attachAsync(connection(database));
+      let tx;
+      try {
+        tx = await c.transactionAsync({ isolation });
+        const results = [];
+        for (const sql of statements(script)) {
+          try {
+            results.push(await tx.queryAsync(sql));
+          } catch (e) {
+            throw new Error(`${e.message}\n${sql.slice(0, 300)}`);
+          }
+        }
+        // As alterações devem persistir mesmo se a ferramenta desfizer sua transação externa.
+        await tx.rollbackAsync();
+        tx = null;
+        return results;
+      } finally {
+        if (tx) await tx.rollbackAsync().catch(() => {});
+        await c.detachAsync();
+      }
+    }
+
+    const sql = configure({ SENHA: 'TROQUE_POR_SENHA_FORTE' });
+    for (const isolation of [Firebird.ISOLATION_READ_COMMITTED, Firebird.ISOLATION_REPEATABLE_READ]) {
+      const db = await create();
+      await gui(db, diagnostic, isolation);
+      const result = await gui(db, sql, isolation);
+      assert.match(JSON.stringify(result.at(-1)), /INSTALACAO CONCLUIDA/);
+      assert.equal(result.at(-2).length, 15);
+      assert.equal((await tables(db)).length, 5);
+      assert.deepEqual(await query(db, 'SELECT EMPRESA_ID FROM PORTAL_INSTALACAO', 'PORTAL_RO', 'localtest123'),
+        [{ EMPRESA_ID: 'empresa-teste' }]);
+    }
+
+    const partial = await create();
+    ok(partial, sql.slice(0, sql.indexOf('-- 2.1. Historico')));
+    ok(partial, `INSERT INTO PORTAL_CONSUMO_MENSAL
+      (EMPRESA_ID, MES, TIPO, VERSAO_CONFIG, FORNECEDOR, QUANTIDADE, REVISAO, ATUALIZADO_EM)
+      VALUES ('empresa-teste', '2026-12', 'serasa', 1, 'getbyte', 7, 1, '2026-12-26T00:00:00.000Z');
+      COMMIT;`);
+    await assert.rejects(gui(partial, configure({ VALOR_ID: 'outra-empresa' }), Firebird.ISOLATION_READ_COMMITTED),
+      /identidade existente e diferente/);
+    assert.deepEqual(await query(partial, "SELECT RDB$EXCEPTION_NAME FROM RDB$EXCEPTIONS"), []);
+    const recovered = await gui(partial, sql, Firebird.ISOLATION_REPEATABLE_READ);
+    assert.match(JSON.stringify(recovered.at(-1)), /INSTALACAO CONCLUIDA/);
+    assert.equal((await query(partial, 'SELECT QUANTIDADE FROM PORTAL_CONSUMO_MENSAL'))[0].QUANTIDADE, 7);
+    assert.doesNotMatch(ok(partial, diagnostic), /AUSENTE/);
+
+    const noAuto = await create();
+    const file = join(dir, 'noauto.sql');
+    writeFileSync(file, sql, { mode: 0o600 });
+    const c = connection(noAuto);
+    const r = spawnSync('isql-fb', ['-b', '-n', '-q', '-user', c.user, '-password', c.password,
+      '-ch', 'UTF8', `[${host}]/3050:${noAuto}`, '-i', file], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /INSTALACAO CONCLUIDA/);
+    assert.equal((await tables(noAuto)).length, 5);
+  });
+
   await t.test('interrompe quando encontra estrutura antiga ou incompatível', async () => {
     const legacy = await create();
     ok(legacy, `CREATE TABLE PORTAL_RESULTADOS (ID VARCHAR(64) NOT NULL PRIMARY KEY);

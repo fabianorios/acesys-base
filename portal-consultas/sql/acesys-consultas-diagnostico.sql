@@ -1,6 +1,8 @@
 -- Diagnostico somente leitura da instalacao do portal de consultas no Firebird 3+.
 -- Execute como administrador, antes ou depois da instalacao.
 -- Nao cria, altera ou exclui objetos, usuarios ou dados.
+-- Em ferramentas graficas, conecte usando UTF-8 e execute as consultas uma a uma.
+-- O arquivo nao contem comandos de controle de transacao.
 --
 -- Windows (PowerShell): ajuste a pasta para a versao instalada do Firebird.
 --   $env:FIREBIRD = "C:\Program Files\Firebird\Firebird_3_0"
@@ -11,7 +13,6 @@
 --   isql-fb -b -user SYSDBA -fetch_password /caminho/senha-admin -ch UTF8 localhost:/caminho/acesys.fdb -i acesys-consultas-diagnostico.sql
 
 SET NAMES UTF8;
-SET TRANSACTION READ ONLY;
 
 -- 1. Versao do servidor e banco conectado.
 SELECT CAST(RDB$GET_CONTEXT('SYSTEM', 'ENGINE_VERSION') AS VARCHAR(20)) AS VERSAO,
@@ -170,5 +171,3 @@ SELECT CAST(TRIM(RDB$RELATION_NAME) AS VARCHAR(31)) AS OBJETO,
 FROM RDB$RELATIONS
 WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0
 ORDER BY 1;
-
-ROLLBACK;
