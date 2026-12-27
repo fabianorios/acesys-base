@@ -61,7 +61,7 @@ test('Firebird real: instalação, permissões restritas, gravação, leitura e 
 
   let script = readFileSync(new URL('../sql/acesys-consultas-firebird.sql', import.meta.url), 'utf8');
   // The local test users already exist in the Firebird server's user database.
-  script = script.replace(/^CREATE USER PORTAL_RW .*$/m, '');
+  script = script.replace("EMPRESA        = 'TROQUE_PELO_ID_DA_EMPRESA'", "EMPRESA        = 'empresa-teste'");
   isql(script);
 
   let time = Date.now();

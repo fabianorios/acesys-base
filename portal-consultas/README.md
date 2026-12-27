@@ -42,24 +42,29 @@ Cada empresa tem sua própria conexão. Não é necessário vincular cada empres
 ### Armazenar resultados e consumo no Acesys
 
 1. Faça backup do banco Firebird e execute o procedimento primeiro em homologação.
-2. Edite uma cópia de [`sql/acesys-consultas-firebird.sql`](sql/acesys-consultas-firebird.sql): substitua `PORTAL_RO` pelo usuário de leitura existente, defina a senha de `PORTAL_RW` e ajuste o nome da tabela de identidade.
-3. Como administrador do banco, execute o arquivo em cada instalação do Acesys:
+2. Edite uma cópia de [`sql/acesys-consultas-firebird.sql`](sql/acesys-consultas-firebird.sql) e preencha somente a seção **EDITE AQUI**: senha do usuário de leitura `PORTAL_RO`, senha do usuário de gravação `PORTAL_RW` e identificador da empresa. Em `CADASTROS`, informe opcionalmente as tabelas ou views de clientes e fornecedores que o usuário de leitura poderá consultar.
+3. Na ferramenta gráfica do Windows, conecte como administrador usando UTF-8 e execute o arquivo inteiro no executor de scripts. Se a ferramenta executar apenas um comando por vez, selecione o bloco de `EXECUTE BLOCK` até o `END` anterior à segunda linha `SET TERM`, sem incluir o `^`, e execute a seleção como um único comando. Confira se aparece `INSTALACAO CONCLUIDA` e apague a cópia que contém as senhas.
+
+   O script cria os dois usuários se eles não existirem e preserva os usuários existentes e suas senhas. O administrador executa somente a instalação; o portal usa os dois usuários restritos.
+
+   Se ocorrer um erro, corrija a causa e execute novamente o mesmo arquivo. Ele cria somente o que falta e preserva os dados. [`sql/acesys-consultas-diagnostico.sql`](sql/acesys-consultas-diagnostico.sql) contém consultas opcionais de conferência.
+
+   Também é possível executar pelo `isql`:
 
    ```bash
    isql-fb -b -user SYSDBA -fetch_password /caminho/senha-admin -ch UTF8 localhost:/caminho/acesys.fdb -i acesys-consultas-firebird.sql
    ```
 
-   O arquivo também contém o comando para Windows. Apague a cópia que contém a senha depois da execução.
 4. Configure `fonte.armazenamento` de cada empresa, como em [`config/portal.example.json`](config/portal.example.json), e defina as credenciais separadas no ambiente.
 5. Inicie o portal. Antes de gerar um orçamento e antes de confirmar uma consulta, ele verifica a conexão, as tabelas, a identidade da instalação e as permissões.
 
-O script cria `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
+O script cria `PORTAL_INSTALACAO`, `PORTAL_RESULTADOS`, `PORTAL_CONSUMO_MENSAL`, `PORTAL_VERSOES` e `PORTAL_CONSUMO_DETALHADO`. `PORTAL_INSTALACAO` identifica a instalação, e os dois usuários do portal recebem somente `SELECT` nessa tabela. Configure `fonte.mapeamento.identidade` no portal com a tabela `PORTAL_INSTALACAO`, a coluna `EMPRESA_ID` e o mesmo identificador informado no script. O usuário `PORTAL_RW` pode inserir resultados, consumo detalhado e registros de histórico, e inserir e atualizar o consumo mensal. Ele não pode excluir registros. Ele não recebe permissão para alterar as tabelas de cadastro. Os comandos parametrizados de inserção estão comentados no final do mesmo arquivo. O portal não cria tabelas nem executa o script de instalação.
 
 Os resultados e o histórico das consultas são gravados no Acesys como JSON legível em UTF-8, para que a Acesys possa validá-los diretamente no Firebird. `PORTAL_CONSUMO_DETALHADO` guarda uma linha por consulta, tipo e fornecedor, e linhas separadas para os estornos. O consumo mensal também pode ser lido por SQL. O final do script traz exemplos dessas consultas. Esses dados ficam no Acesys sem exclusão automática; a Acesys decide quando removê-los conforme sua própria política. Como contêm dados pessoais, conceda acesso somente a usuários autorizados e inclua essas tabelas nos backups do Firebird.
 
 Antes da gravação, o portal mantém uma cópia criptografada na fila persistente `fila_acesys`, no banco do próprio portal. A fila sobrevive a reinicializações e é verificada a cada 15 segundos. Se o Firebird falhar, a fila repete somente a gravação, sem chamar novamente o fornecedor e sem cobrar outra vez. Após a confirmação, o conteúdo da fila é apagado e a consulta local é reduzida aos dados de controle. Sem armazenamento configurado, as novas consultas ficam desativadas.
 
-Ao iniciar, o portal transfere automaticamente para essa fila o consumo detalhado que versões anteriores desta integração mantinham em `consumo_acesys`, soma esses registros aos totais agregados e apaga as linhas anteriores, tudo na mesma transação. Reiniciar o portal não repete a soma. Se a versão anterior desta integração já tiver criado as tabelas no Firebird, siga a seção de atualização no final do script SQL antes de iniciar esta versão.
+Ao iniciar, o portal transfere automaticamente para essa fila o consumo detalhado que versões anteriores desta integração mantinham em `consumo_acesys`, soma esses registros aos totais agregados e apaga as linhas anteriores, tudo na mesma transação. Reiniciar o portal não repete a soma. Se a versão anterior desta integração já tiver criado as tabelas no Firebird, execute novamente o script SQL atual antes de iniciar esta versão.
 
 #### Dados que permanecem no portal
 
@@ -78,7 +83,7 @@ Para estornar uma consulta, o portal lê o consumo detalhado no Acesys ou na fil
 
 O mapeamento exige:
 
-- `identidade`: tabela com uma única linha que identifica a instalação. Se o valor for diferente do esperado, nenhuma informação é retornada. Quando o Acesys não tiver essa informação, crie uma view dedicada ou outra estrutura aprovada pelo responsável pelo banco.
+- `identidade`: tabela com uma única linha que identifica a instalação. Se o valor for diferente do esperado, nenhuma informação é retornada. Quando o Acesys não tiver essa informação, use a tabela `PORTAL_INSTALACAO` criada pelo script de armazenamento.
 - `fontes`: uma ou mais tabelas ou views de clientes e fornecedores.
 - `campos`: correspondência entre os campos do portal e as colunas do Acesys. `numero`, `documento` e `nome` são obrigatórios.
 - `filtros`: filtros opcionais de empresa ou filial, aplicados a cada fonte.
